@@ -10,3 +10,4 @@ pub mod cpu;
 pub mod disasm;
 pub mod dma;
 pub mod snes;
+pub mod spc700;
