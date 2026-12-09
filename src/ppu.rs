@@ -257,6 +257,11 @@ pub struct Ppu {
     /// while it's drawing.)
     pub beam_v: u16,
     pub beam_h: u16,
+
+    /// Something that watches the PPU draw (netplay's own view, see src/ownview.rs): after
+    /// each piece of a line is drawn it gets the PPU (read only) and which pixels
+    /// (from..to) of line `line_y()` were drawn. It can't change anything. Not saved.
+    pub tap: Option<Box<dyn FnMut(&Ppu, usize, usize) + Send>>,
 }
 
 /// `LayerPx::cg` with this bit set holds a direct color instead of a CGRAM number.
@@ -346,6 +351,7 @@ impl Ppu {
             cg_render: 0,
             beam_v: 0,
             beam_h: 0,
+            tap: None,
         }
     }
 
@@ -795,6 +801,119 @@ impl Ppu {
             self.prev_valid = false;
         } else {
             self.draw_pixels(from, to);
+        }
+        if let Some(mut tap) = self.tap.take() {
+            tap(self, from, to);
+            self.tap = Some(tap);
+        }
+    }
+
+    /// The line being drawn (1 = the top visible line; 0 = none).
+    pub fn line_y(&self) -> u16 { self.line_y }
+
+    /// The framebuffer row the line being drawn goes in.
+    pub fn line_row(&self) -> usize { self.line_row as usize }
+
+    /// Netplay own view: pixels `from..to` of the line being drawn again, at twice the
+    /// size (2x2 output pixels for each pixel): `out[r][x * 2 + c]`. Mode 7 is looked up
+    /// again at the in-between positions (half a pixel right, half a line down), so a
+    /// turned or squashed Mode 7 picture gets sharper, not blockier; everything else is
+    /// the same pixel twice. Only reads the PPU, so it can't change what the game sees.
+    /// Call it right after the piece was drawn (the registers are as they were then).
+    pub fn draw_piece_2x(&self, from: usize, to: usize, out: &mut [Vec<u32>; 2]) {
+        let mode = self.mode as usize;
+        let hires_bg = mode == 5 || mode == 6;
+        let hires = hires_bg || self.setini & 8 != 0;
+        if self.force_blank || hires || self.line_y == 0 {
+            // Black, or hires (already 512 wide): the real line, each pixel on both rows.
+            let row = self.line_row as usize * FB_WIDTH;
+            for r in out.iter_mut() {
+                for x in from * 2..to * 2 {
+                    r[x] = if self.force_blank { 0 } else { self.framebuffer[row + x] };
+                }
+            }
+            return;
+        }
+        let y = self.line_y;
+        let used = self.tm | self.ts;
+        let mut objs = [LayerPx::default(); 256];
+        for x in from..to {
+            let o = self.obj_line[x];
+            if o != 0 {
+                let index = o & 0xff;
+                objs[x] = LayerPx { cg: index, prio: ((o >> 8) & 3) as u8, opaque: true, math: index >= 192 };
+            }
+        }
+        let order = if mode == 1 && self.bg3_priority { ORDER_MODE1_BG3_TOP } else { ORDER[mode] };
+        let fixed = self.fixed[0] as u16 | (self.fixed[1] as u16) << 5 | (self.fixed[2] as u16) << 10;
+        let peek = |cg: u16| if cg & DIRECT != 0 { cg & 0x7fff } else { self.cgram[cg as usize & 0xff] };
+        let mut bgs = [[LayerPx::default(); FB_WIDTH]; 4];
+        if mode != 7 {
+            for i in 0..4 {
+                let bpp = BG_BPP[mode][i];
+                if bpp != 0 && used & (1 << i) != 0 {
+                    self.render_bg(i, bpp, y, false, &mut bgs[i], from, to);
+                }
+            }
+        }
+        for (half, row) in out.iter_mut().enumerate() {
+            if mode == 7 {
+                let (bg1, rest) = bgs.split_at_mut(1);
+                self.render_mode7_2x(y, half as i32, &mut bg1[0], &mut rest[0], used, from, to);
+            }
+            for x in from..to {
+                let win = self.windows_at(x as u8);
+                let main_on = self.tm & !(self.tmw & win);
+                let sub_on = self.ts & !(self.tsw & win);
+                let math_win = win & 0x20 != 0;
+                for c in 0..2 {
+                    // Mode 7 layers are kept at 2x across; the others at 1x.
+                    let bx = if mode == 7 { x * 2 + c } else { x };
+                    let main = Self::pick(order, main_on, &bgs, &objs, bx, x);
+                    let sub = Self::pick(order, sub_on, &bgs, &objs, bx, x);
+                    let sub_color = if sub.0 == BACKDROP { peek(0) } else { peek(sub.1) };
+                    let main_color = if main.0 == BACKDROP { peek(0) } else { peek(main.1) };
+                    let color = self.color_math(main.0, main_color, main.2, (sub.0, sub_color), math_win, fixed);
+                    row[x * 2 + c] = self.to_rgb(color);
+                }
+            }
+        }
+    }
+
+    /// `render_mode7` at twice the size across (`out[x * 2 + c]`), for the top (`half` 0)
+    /// or bottom (1) half of the line.
+    fn render_mode7_2x(&self, y: u16, half: i32, bg1: &mut [LayerPx; FB_WIDTH], bg2: &mut [LayerPx; FB_WIDTH], used: u8, from: usize, to: usize) {
+        let direct = self.cgwsel & 1 != 0;
+        let extbg = self.setini & 0x40 != 0;
+        for (layer, out) in [(0usize, bg1), (1usize, bg2)] {
+            if used & (1 << layer) == 0 || (layer == 1 && !extbg) { continue; }
+            let mosaic = self.bg[layer].mosaic;
+            let line = if mosaic { self.mosaic_y } else { y };
+            let block = if mosaic { self.mosaic_size as usize } else { 1 };
+            let (left, step_x, step_y) = self.mode7_line_start(line);
+            // Half a line further down the screen moves the map position by half of
+            // (B, D) (the other way when flipped). Mosaic blocks stay whole.
+            let down = if mosaic { 0 } else if self.m7_vflip { -half } else { half };
+            let (b, d) = (self.m7b as i32, self.m7d as i32);
+            for x in from..to {
+                for c in 0..2 {
+                    let bx = (x - x % block) as i32;
+                    let sub = if mosaic { 0 } else { c as i32 };
+                    // In 1/512ths of a pixel: twice the 1/256ths, plus the half steps.
+                    let px = (left.0 + step_x * bx) * 2 + step_x * sub + b * down;
+                    let py = (left.1 + step_y * bx) * 2 + step_y * sub + d * down;
+                    out[x * 2 + c] = LayerPx::default();
+                    let Some(p) = self.mode7_pixel(px >> 9, py >> 9) else { continue };
+                    if layer == 0 {
+                        if p == 0 { continue; }
+                        let cg = if direct { DIRECT | Self::direct_color(p, 0) } else { p as u16 };
+                        out[x * 2 + c] = LayerPx { cg, prio: 0, opaque: true, math: false };
+                    } else {
+                        if p & 0x7f == 0 { continue; }
+                        out[x * 2 + c] = LayerPx { cg: (p & 0x7f) as u16, prio: p >> 7, opaque: true, math: false };
+                    }
+                }
+            }
         }
     }
 

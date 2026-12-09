@@ -14,6 +14,7 @@ pub mod dma;
 pub mod dsp;
 pub mod joypad;
 pub mod msu1;
+pub mod ownview;
 pub mod png;
 pub mod ppu;
 pub mod sa1;
