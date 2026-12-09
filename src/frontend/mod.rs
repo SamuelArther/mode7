@@ -669,7 +669,7 @@ pub fn play(args: &[String]) {
     for w in &cart.warnings { eprintln!("[mode7] warning: {w}"); }
     let saver = SramSaver::new(&rom, &mut cart);
     let name = rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let title = format!("Mode7 - {name}");
+    let title = format!("Mode7 {} beta - {name}", env!("CARGO_PKG_VERSION"));
     println!("[mode7] {} ({}, {})", cart.header.title, cart.map, if cart.header.is_pal() { "PAL 50 Hz" } else { "NTSC 60 Hz" });
 
     let mut p = match new_platform(&title, o.hidden, o.aspect) {

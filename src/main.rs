@@ -19,6 +19,9 @@ use mode7::snes::Snes;
 use std::path::PathBuf;
 
 fn usage() -> ! {
+    eprintln!("Mode7 {} beta: a from-scratch SNES emulator, part of fROM0", env!("CARGO_PKG_VERSION"));
+    eprintln!("© fROM0, Samuel Arther 2026");
+    eprintln!();
     eprintln!("usage: mode7 play <rom.sfc|rom.smc>   (play it in a window)");
     eprintln!("       mode7                         (pick a game from your games folder and play it)");
     eprintln!("       mode7 romdir [folder]         (show or change where your games are)");

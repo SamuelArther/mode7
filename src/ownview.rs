@@ -1,6 +1,7 @@
 //! Netplay "own view": in a split-screen game, each player sees only their own part
 //! of the screen, blown up to fill the screen and drawn again at twice the resolution
-//! (Mode 7 really gets the extra detail; it isn't just stretched).
+//! (Mode 7 really gets the extra detail; it isn't just stretched. Other backgrounds and
+//! sprites have no finer detail to show, so they come out twice as big.)
 //!
 //! The game itself is NEVER changed. Every player's console runs exactly the same
 //! program with exactly the same buttons, so they all stay the same (`state_hash`
@@ -92,16 +93,30 @@ pub struct Game {
     /// Each player's view: picture rows `top..bottom` (0 = the top visible line),
     /// player 1 first. The whole width is always theirs.
     pub views: &'static [(usize, usize)],
-    /// Is the game split right now? Gets the BG mode of each row of the last picture
-    /// (`None` = not drawn, or forced blank).
-    pub split: fn(&[Option<u8>]) -> bool,
+    /// Is the game split right now? Judged from the last picture.
+    pub split: fn(&Frame) -> bool,
+}
+
+/// The last picture, as a game's split rule sees it.
+pub struct Frame<'a> {
+    /// The BG mode of each row (`None` = not drawn, or forced blank).
+    pub modes: &'a [Option<u8>],
+    big: &'a [u32],
+}
+
+impl Frame<'_> {
+    /// The color (0x00RRGGBB) at (x, row) of the normal 256-wide picture.
+    pub fn pixel(&self, x: usize, row: usize) -> u32 {
+        self.big[row * 2 * W + x * 2]
+    }
 }
 
 /// Super Mario Kart, 2 players: player 1 on top (rows 0-106), player 2 below (rows
 /// 112-218; the game blanks 107-113 and 219-223). Each half has a strip of background
 /// (Mode 0: the hills and the sky) above the track (Mode 7). With 1 player the bottom
 /// half is the map, which is Mode 7 all the way down.
-fn smk_split(rows: &[Option<u8>]) -> bool {
+fn smk_split(f: &Frame) -> bool {
+    let rows = f.modes;
     SMK_VIEWS.iter().all(|&(top, bottom)| {
         let half = &rows[top..bottom];
         // Somewhere in the top quarter of the half it's not Mode 7 (the horizon),
@@ -112,7 +127,24 @@ fn smk_split(rows: &[Option<u8>]) -> bool {
 }
 const SMK_VIEWS: &[(usize, usize)] = &[(0, 107), (112, 219)];
 
-pub const GAMES: &[Game] = &[Game { name: "Super Mario Kart", title: "SUPER MARIO KART", views: SMK_VIEWS, split: smk_split }];
+/// Top Gear 3000, 2 players (Championship, 2 PLAYERS): player 1 on top (rows 0-107),
+/// player 2 below (rows 116-223); the game blanks the rows between (108-114 in the
+/// race, 108-115 on the setup and shop screens, where each player has their own menus,
+/// so the own view is on there too). The whole picture is Mode 1. VS Mode splits the
+/// same rows, but into four quarters (four cars, a black bar down the middle): that
+/// isn't two players' halves, so the own view stays off.
+fn tg3000_split(f: &Frame) -> bool {
+    let m = f.modes;
+    let drawn = |rows: std::ops::Range<usize>| m[rows].iter().all(Option::is_some);
+    // Down the middle of the top half: a picture, not VS Mode's black bar.
+    let middle = (10..100).flat_map(|row| (120..136).map(move |x| (x, row))).filter(|&(x, row)| f.pixel(x, row) != 0).count();
+    drawn(0..108) && m[108..115].iter().all(Option::is_none) && drawn(116..224) && middle > 16 * 90 / 4
+}
+
+pub const GAMES: &[Game] = &[
+    Game { name: "Super Mario Kart", title: "SUPER MARIO KART", views: SMK_VIEWS, split: smk_split },
+    Game { name: "Top Gear 3000", title: "TOP GEAR 3000", views: &[(0, 108), (116, 224)], split: tg3000_split },
+];
 
 impl Game {
     /// The game in this console, if it's one we know.
@@ -186,7 +218,7 @@ impl OwnView {
 
     /// Is the game split right now (judging by the last picture)?
     pub fn split(&self) -> bool {
-        (self.game.split)(&self.modes)
+        (self.game.split)(&Frame { modes: &self.modes, big: &self.big })
     }
 
     /// This player's own view of the last picture (width, height, RGB bytes), or None
@@ -231,15 +263,37 @@ mod tests {
 
     #[test]
     fn smk_split_rule() {
+        let big = vec![0; W * ROWS * 2];
+        let split = |rows: &[Option<u8>]| smk_split(&Frame { modes: rows, big: &big });
         let mut rows = vec![Some(7u8); 224];
-        assert!(!smk_split(&rows), "all Mode 7 (1 player: the map below)");
+        assert!(!split(&rows), "all Mode 7 (1 player: the map below)");
         for r in 0..20 {
             rows[r] = Some(1);
         }
-        assert!(!smk_split(&rows), "a horizon on top only");
+        assert!(!split(&rows), "a horizon on top only");
         for r in 112..132 {
             rows[r] = Some(1);
         }
-        assert!(smk_split(&rows), "a horizon above each half");
+        assert!(split(&rows), "a horizon above each half");
+    }
+
+    #[test]
+    fn tg3000_split_rule() {
+        let mut big = vec![0x404040u32; W * ROWS * 2];
+        let mut rows = vec![Some(1u8); 224];
+        let split = |rows: &[Option<u8>], big: &[u32]| tg3000_split(&Frame { modes: rows, big });
+        assert!(!split(&rows, &big), "one picture (the title, the track page)");
+        for r in 108..115 {
+            rows[r] = None;
+        }
+        assert!(split(&rows, &big), "two halves (the race)");
+        rows[115] = None;
+        assert!(split(&rows, &big), "two halves (the setup and the shop)");
+        for row in 0..ROWS * 2 {
+            big[row * W + 240..row * W + 272].fill(0);
+        }
+        assert!(!split(&rows, &big), "four quarters (VS Mode)");
+        let none = vec![None; 224];
+        assert!(!split(&none, &big), "nothing drawn");
     }
 }

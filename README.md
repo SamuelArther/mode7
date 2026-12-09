@@ -90,6 +90,13 @@ finds them. The XBand modem's keyboard is in as well (for test ROMs; there's no 
 The sound computer's tiny 64-byte start-up program (the IPL) is built in: Mode7 has its own, written from
 scratch. If you put the real one in the firmware folder as `spc700.rom`, Mode7 uses that instead.
 
+## Netplay own view
+
+In a split-screen game, each player can see just their own half of the screen, filling the window at twice
+the resolution (Mode 7 tracks are really drawn with twice the detail, not just stretched). The game itself never
+changes, so every player's console stays in exactly the same state (`tests/ownview.rs` checks it on every
+frame). Works in *Super Mario Kart* (2 players) and *Top Gear 3000* (Championship, 2 players).
+
 ## Trying it
 
 ```
