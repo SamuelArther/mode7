@@ -10,6 +10,7 @@ pub mod cpu;
 pub mod disasm;
 pub mod dma;
 pub mod joypad;
+pub mod png;
 pub mod ppu;
 pub mod snes;
 pub mod spc700;

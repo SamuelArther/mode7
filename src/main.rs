@@ -3,6 +3,8 @@
 //!     mode7 <rom.sfc>                 show what's in the cartridge header
 //!     mode7 <rom.sfc> -n 1000         ...then run 1000 CPU instructions
 //!     mode7 <rom.sfc> -n 1000 --trace ...printing each instruction as it runs
+//!     mode7 <rom.sfc> --frames 60 --dump out.png   run 60 frames, save the last picture
+//!                                                  (.png or .ppm)
 
 use mode7::cart::Cart;
 use mode7::disasm;
@@ -10,7 +12,7 @@ use mode7::snes::Snes;
 use std::path::PathBuf;
 
 fn usage() -> ! {
-    eprintln!("usage: mode7 <rom.sfc|rom.smc> [-n INSTRUCTIONS] [--trace]");
+    eprintln!("usage: mode7 <rom.sfc|rom.smc> [-n INSTRUCTIONS] [--trace] [--frames N] [--dump out.png|out.ppm]");
     std::process::exit(2);
 }
 
@@ -18,11 +20,15 @@ fn main() {
     let mut rom_path = None;
     let mut instructions: u64 = 0;
     let mut trace = false;
+    let mut frames: u64 = 0;
+    let mut dump: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-n" => instructions = args.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage()),
             "--trace" | "-t" => trace = true,
+            "--frames" | "-f" => frames = args.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage()),
+            "--dump" | "-d" => dump = Some(args.next().map(PathBuf::from).unwrap_or_else(|| usage())),
             "-h" | "--help" => usage(),
             _ if rom_path.is_none() => rom_path = Some(PathBuf::from(arg)),
             _ => usage(),
@@ -38,6 +44,10 @@ fn main() {
         }
     };
     print_header(&cart);
+    if frames > 0 {
+        run_frames(cart, frames, dump);
+        return;
+    }
     if instructions == 0 { return; }
 
     let mut snes = Snes::new(cart);
@@ -54,6 +64,32 @@ fn main() {
         cpu.pbr, cpu.pc,
         if cpu.stopped { " (stopped)" } else if cpu.waiting { " (waiting for an interrupt)" } else { "" },
     );
+}
+
+/// Run whole frames with no window (handy for checking the picture), then save the last one.
+fn run_frames(cart: Cart, frames: u64, dump: Option<PathBuf>) {
+    let mut snes = Snes::new(cart);
+    let started = std::time::Instant::now();
+    for _ in 0..frames {
+        snes.run_frame();
+    }
+    let secs = started.elapsed().as_secs_f64();
+    println!(
+        "
+ran {frames} frames in {secs:.2} s ({:.1} frames per second). now at {:02X}:{:04X}",
+        frames as f64 / secs, snes.cpu.pbr, snes.cpu.pc,
+    );
+    if let Some(path) = dump {
+        let (w, h) = snes.bus.ppu.frame_size();
+        let rgb = snes.bus.ppu.frame_rgb();
+        match mode7::png::write_image(&path, w, h, &rgb) {
+            Ok(()) => println!("saved the last frame ({w}x{h}) to {}", path.display()),
+            Err(e) => {
+                eprintln!("couldn't save {}: {e}", path.display());
+                std::process::exit(1);
+            }
+        }
+    }
 }
 
 fn print_header(cart: &Cart) {
