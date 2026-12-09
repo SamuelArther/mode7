@@ -377,7 +377,8 @@ pub struct Win32 {
 impl Win32 {
     /// Make the window. `hidden` = never show it (for tests): no window on screen, no
     /// focus stealing, and no sound device either (so nothing plays out loud).
-    pub fn new(title: &str, hidden: bool) -> Result<Win32, String> {
+    /// `shape` is how wide the inside of the window starts out, compared to its height.
+    pub fn new(title: &str, hidden: bool, shape: f32) -> Result<Win32, String> {
         unsafe {
             SetProcessDpiAwarenessContext(-4); // per-monitor DPI aware: sharp on high-DPI screens
             timeBeginPeriod(1);               // 1 ms sleep precision
@@ -395,12 +396,12 @@ impl Win32 {
                 0, 0, 100, 100, std::ptr::null_mut(), std::ptr::null_mut(), inst, std::ptr::null_mut());
             if hwnd.is_null() { return Err("Windows wouldn't make a window".into()); }
 
-            // size it so the INSIDE is 4:3 and 3x the SNES's 224 lines (scaled for the
-            // screen's DPI, and never taller than most of the screen), centered
+            // size it so the INSIDE is the picture's shape and 3x the SNES's 224 lines
+            // (scaled for the screen's DPI, and never taller than most of the screen), centered
             let dpi = GetDpiForWindow(hwnd).max(96) as i32;
             let (sw, sh) = (GetSystemMetrics(0), GetSystemMetrics(1));
             let ch = (672 * dpi / 96).min(sh * 4 / 5);
-            let mut r = Rect { left: 0, top: 0, right: ch * 4 / 3, bottom: ch };
+            let mut r = Rect { left: 0, top: 0, right: (ch as f32 * shape).round() as i32, bottom: ch };
             AdjustWindowRectEx(&mut r, WS_OVERLAPPEDWINDOW, 0, 0);
             let (ww, wh) = (r.right - r.left, r.bottom - r.top);
             SetWindowPos(hwnd, std::ptr::null_mut(), ((sw - ww) / 2).max(0), ((sh - wh) / 2).max(0), ww, wh, SWP_NOZORDER | SWP_NOACTIVATE);

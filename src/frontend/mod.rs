@@ -49,6 +49,36 @@ const AUDIO_TARGET_SECS: f64 = 0.06;
 /// SNES pixels are a little wider than they are tall: 8 wide for every 7 tall.
 const PIXEL_ASPECT: f32 = 8.0 / 7.0;
 
+/// How the picture is shaped in the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Aspect {
+    /// Like a real SNES on a TV: each pixel 8 wide for every 7 tall, so the whole picture
+    /// comes out about 4:3. (`--aspect 4:3`, the normal one)
+    Tv,
+    /// Square pixels: 256x224 shown exactly as stored, a bit narrower. (`--aspect native`)
+    Native,
+}
+
+impl Aspect {
+    fn parse(s: &str) -> Result<Aspect, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "4:3" | "tv" => Ok(Aspect::Tv),
+            "native" | "1:1" | "square" => Ok(Aspect::Native),
+            _ => Err(format!("--aspect is 4:3 or native, not \"{s}\"")),
+        }
+    }
+    fn flipped(self) -> Aspect {
+        match self { Aspect::Tv => Aspect::Native, Aspect::Native => Aspect::Tv }
+    }
+    /// How wide one (normal, not hires) SNES pixel looks compared to its height.
+    fn pixel_width(self) -> f32 {
+        match self { Aspect::Tv => PIXEL_ASPECT, Aspect::Native => 1.0 }
+    }
+    fn describe(self) -> &'static str {
+        match self { Aspect::Tv => "4:3 (like a TV)", Aspect::Native => "native (square pixels)" }
+    }
+}
+
 // ======================================================================================
 // What a platform (an OS backend) has to provide
 // ======================================================================================
@@ -311,7 +341,10 @@ impl KeyScript {
 /// lines are just stretched to match). It's 224 lines tall, or 239 in the PPU's "overscan"
 /// mode, and double that (448/478) when the game uses interlace. We show all of it: SNES
 /// games don't hide junk at the edges like some NES games do.
-pub fn display_frame(ppu: &Ppu, f: &mut Frame) {
+///
+/// The pixels are always copied as they are; `aspect` only changes the shape the window
+/// draws them in.
+pub fn display_frame(ppu: &Ppu, f: &mut Frame, aspect: Aspect) {
     let (w, h) = ppu.frame_size();
     f.width = w;
     f.height = h;
@@ -326,11 +359,12 @@ pub fn display_frame(ppu: &Ppu, f: &mut Frame) {
             f.pixels.extend(row.iter().skip(1).step_by(2));
         }
     }
-    // How wide it LOOKS: 256 SNES pixels at 8:7 each, next to how many TV lines there are.
-    // (Hires pixels are half as wide; interlaced lines are half as tall.)
-    let tv_width = if ppu.frame_hires { w / 2 } else { w } as f32 * PIXEL_ASPECT;
-    let tv_lines = if ppu.frame_interlace { h / 2 } else { h } as f32;
-    f.aspect = tv_width / tv_lines;
+    // How wide it LOOKS: 256 SNES pixels (8:7 each on a TV, square in native), next to how
+    // many lines there are. Hires pixels are half as wide and interlaced lines half as
+    // tall, so a 512x448 picture has the same shape as a 256x224 one.
+    let width = if ppu.frame_hires { w / 2 } else { w } as f32 * aspect.pixel_width();
+    let lines = if ppu.frame_interlace { h / 2 } else { h } as f32;
+    f.aspect = width / lines;
 }
 
 /// Save a Frame as a PNG picture.
@@ -547,6 +581,8 @@ struct Options {
     mute: bool,
     /// print the speed every second
     stats: bool,
+    /// the picture's shape (F3 flips it while playing)
+    aspect: Aspect,
 }
 
 fn env_on(name: &str) -> bool { std::env::var(name).map(|v| !v.is_empty() && v != "0").unwrap_or(false) }
@@ -565,6 +601,7 @@ impl Options {
             uncapped: env_on("MODE7_UNCAPPED"),
             mute: env_on("MODE7_MUTE"),
             stats: env_on("MODE7_STATS"),
+            aspect: Aspect::Tv,
         };
         let mut it = args.iter();
         while let Some(a) = it.next() {
@@ -578,6 +615,7 @@ impl Options {
                 "--dump" => o.dump = val()?.split(',').filter_map(|x| x.trim().parse().ok()).collect(),
                 "--dump-dir" => o.dump_dir = val()?.into(),
                 "--wav" => o.wav = Some(val()?.into()),
+                "--aspect" => o.aspect = Aspect::parse(&val()?)?,
                 s if s.starts_with("--") => return Err(format!("unknown option {s}")),
                 s if o.rom.is_none() => o.rom = Some(s.into()),
                 s => return Err(format!("only one game at a time (what's \"{s}\"?)")),
@@ -587,7 +625,7 @@ impl Options {
     }
 }
 
-const USAGE: &str = "usage: mode7 play <rom.sfc> [--hidden] [--frames N] [--dump N,N,...] [--dump-dir DIR] [--wav FILE] [--stats] [--uncapped] [--mute]";
+const USAGE: &str = "usage: mode7 play <rom.sfc> [--hidden] [--frames N] [--dump N,N,...] [--dump-dir DIR] [--wav FILE] [--stats] [--uncapped] [--mute] [--aspect 4:3|native]";
 
 // ======================================================================================
 // mode7 play <rom>
@@ -627,7 +665,7 @@ pub fn play(args: &[String]) {
     let title = format!("Mode7 - {name}");
     println!("[mode7] {} ({}, {})", cart.header.title, cart.map, if cart.header.is_pal() { "PAL 50 Hz" } else { "NTSC 60 Hz" });
 
-    let mut p = match new_platform(&title, o.hidden) {
+    let mut p = match new_platform(&title, o.hidden, o.aspect) {
         Ok(p) => p,
         Err(e) => { eprintln!("couldn't open a window: {e}"); std::process::exit(1); }
     };
@@ -636,11 +674,12 @@ pub fn play(args: &[String]) {
 }
 
 #[cfg(windows)]
-fn new_platform(title: &str, hidden: bool) -> Result<Box<dyn Platform>, String> {
-    Ok(Box::new(win32::Win32::new(title, hidden)?))
+fn new_platform(title: &str, hidden: bool, aspect: Aspect) -> Result<Box<dyn Platform>, String> {
+    // the window starts out the shape of a normal 256x224 picture
+    Ok(Box::new(win32::Win32::new(title, hidden, 256.0 * aspect.pixel_width() / 224.0)?))
 }
 #[cfg(not(windows))]
-fn new_platform(_title: &str, _hidden: bool) -> Result<Box<dyn Platform>, String> {
+fn new_platform(_title: &str, _hidden: bool, _aspect: Aspect) -> Result<Box<dyn Platform>, String> {
     Err("there's no window/sound backend for this OS yet (macOS and Linux are planned)".into())
 }
 
@@ -662,6 +701,7 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, mut scripts: 
     let fps = if snes.bus.timing.pal { PAL_FPS } else { NTSC_FPS };
     let frame_secs = 1.0 / fps;
     let mut frame = Frame { pixels: Vec::new(), width: 0, height: 0, aspect: 4.0 / 3.0 };
+    let mut aspect = o.aspect;
     let mut events = Vec::new();
     let mut pads = Vec::new();
     let mut audio = p.audio_rate().map(AudioSync::new);
@@ -698,6 +738,14 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, mut scripts: 
                     saver.update(&snes.bus.cart.sram, true); // don't lose a save that's still waiting
                     snes.reset();
                     println!("[mode7] reset");
+                }
+                Event::KeyDown { key: Key::F(3), .. } => {
+                    aspect = aspect.flipped();
+                    println!("[mode7] picture shape: {}", aspect.describe());
+                    if frame.width > 0 {
+                        display_frame(&snes.bus.ppu, &mut frame, aspect);
+                        p.present(&frame);
+                    }
                 }
                 Event::KeyDown { key: Key::F(5), .. } => save_state_file(&mut snes, state_path),
                 Event::KeyDown { key: Key::F(9), .. } => load_state_file(&mut snes, state_path),
@@ -745,7 +793,7 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, mut scripts: 
             }
 
             if o.dump.contains(&emulated) {
-                display_frame(&snes.bus.ppu, &mut frame);
+                display_frame(&snes.bus.ppu, &mut frame, aspect);
                 let path = o.dump_dir.join(format!("frame_{emulated:05}.png"));
                 match save_png(&path, &frame) {
                     Ok(()) => println!("[mode7] saved frame {emulated} ({}x{}) to {}", frame.width, frame.height, path.display()),
@@ -757,7 +805,7 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, mut scripts: 
 
         saver.update(&snes.bus.cart.sram, false);
         if due > 0 {
-            display_frame(&snes.bus.ppu, &mut frame);
+            display_frame(&snes.bus.ppu, &mut frame, aspect);
             p.present(&frame);
             shown += 1;
         }
@@ -824,6 +872,26 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, mut scripts: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both shapes, with and without hires (512 wide) and interlace (448 tall): doubling the
+    /// pixels mustn't change the shape.
+    #[test]
+    fn picture_shapes() {
+        let mut ppu = Ppu::new(false);
+        let mut f = Frame { pixels: Vec::new(), width: 0, height: 0, aspect: 0.0 };
+        for (hires, interlace) in [(false, false), (true, false), (false, true), (true, true)] {
+            ppu.frame_hires = hires;
+            ppu.frame_interlace = interlace;
+            display_frame(&ppu, &mut f, Aspect::Tv);
+            assert!((f.aspect - 256.0 * 8.0 / 7.0 / 224.0).abs() < 1e-4, "TV {hires} {interlace}: {}", f.aspect);
+            assert_eq!((f.width, f.height), (if hires { 512 } else { 256 }, if interlace { 448 } else { 224 }));
+            display_frame(&ppu, &mut f, Aspect::Native);
+            assert!((f.aspect - 256.0 / 224.0).abs() < 1e-4, "native {hires} {interlace}: {}", f.aspect);
+        }
+        assert_eq!(Aspect::parse("4:3"), Ok(Aspect::Tv));
+        assert_eq!(Aspect::parse("native"), Ok(Aspect::Native));
+        assert!(Aspect::parse("16:9").is_err());
+    }
 
     #[test]
     fn frame_rates() {

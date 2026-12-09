@@ -34,8 +34,14 @@ mode7 play game.sfc
 | Right Shift or Backspace | Back | Select |
 
 A second controller plays as player 2. **Esc** quits, **F2** is the reset button, **F11** (or Alt+Enter)
-switches fullscreen. Battery saves go in `~/.mode7/saves/<game>.srm`, saved about a second after
+switches fullscreen, and **F3** flips the picture's shape (below). Battery saves go in `~/.mode7/saves/<game>.srm`, saved about a second after
 the game writes them (and when you quit).
+
+**Picture shape.** A real SNES draws pixels a little wider than they are tall (8:7), so on a TV
+the 256x224 picture comes out 4:3. That's how Mode7 shows it unless you say `--aspect native`,
+which shows square pixels instead (256x224 exactly as stored, a bit narrower). **F3** flips between
+the two while you play. Hires and interlaced pictures (512 wide, 448 tall) keep the same shape in
+both, and saved pictures (`--dump`, `MODE7_DUMP_DIR`) are always the raw pixels.
 
 **F5** makes a save state (a snapshot of the exact moment, kept in `~/.mode7/states/<game>.m7s`,
 one per game) and **F9** jumps back to it. A state has everything in it: both CPUs, the picture
