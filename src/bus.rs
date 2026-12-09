@@ -326,6 +326,11 @@ impl cpu::Bus for Bus {
     fn idle(&mut self) {
         self.cpu_tick(6);
     }
+    /// Vectors are read like normal, but a cartridge chip (the SA-1) may swap in its own.
+    fn read_vector(&mut self, addr: u32) -> u8 {
+        let v = cpu::Bus::read(self, addr);
+        self.cart.vector_override(addr).unwrap_or(v)
+    }
 }
 
 #[cfg(test)]

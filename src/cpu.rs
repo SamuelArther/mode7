@@ -28,6 +28,10 @@ pub trait Bus {
     fn write(&mut self, addr: u32, value: u8);
     /// An "internal operation" cycle: the CPU is busy thinking and doesn't use memory.
     fn idle(&mut self);
+    /// Read a byte of an interrupt or reset vector. The real chip has a pin (VPB) that says
+    /// "I'm reading a vector right now", and some cartridge chips (like the SA-1) use it to
+    /// hand the CPU a different address. Normally it's just a read.
+    fn read_vector(&mut self, addr: u32) -> u8 { self.read(addr) }
 }
 
 // The bits of the P (processor status) register.
@@ -126,8 +130,8 @@ impl Cpu {
         self.pbr = 0;
         self.waiting = false;
         self.stopped = false;
-        let lo = bus.read(0xfffc) as u16;
-        let hi = bus.read(0xfffd) as u16;
+        let lo = bus.read_vector(0xfffc) as u16;
+        let hi = bus.read_vector(0xfffd) as u16;
         self.pc = hi << 8 | lo;
     }
 
@@ -396,8 +400,8 @@ impl Cpu {
         self.p = (self.p | FLAG_I) & !FLAG_D;
         self.pbr = 0;
         let v = self.vector(kind);
-        let lo = bus.read(v) as u16;
-        let hi = bus.read(v + 1) as u16;
+        let lo = bus.read_vector(v) as u16;
+        let hi = bus.read_vector(v + 1) as u16;
         self.pc = hi << 8 | lo;
     }
 
