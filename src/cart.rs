@@ -1,0 +1,403 @@
+//! The game cartridge: loading a ROM file, reading its header, and working out
+//! how its chips are wired into the SNES address space.
+//!
+//! Every SNES game has a small "internal header" near the end of its first bank that
+//! tells the console's makers (and us) the game's title, size, and wiring. The trouble is
+//! that where that header lives depends on the wiring, which is what we're trying to find
+//! out! So we look in every place it could be and score how believable each one looks.
+//!
+//! The three wirings handled here:
+//! - LoROM: the ROM shows up in 32 KB pieces at $8000-$FFFF of each bank. Header at file offset $7FC0.
+//! - HiROM: the ROM shows up in full 64 KB banks. Header at $FFC0.
+//! - ExHiROM: HiROM stretched past 4 MB (Tales of Phantasia, Star Ocean). Header at $40FFC0.
+
+use std::fmt;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MapMode {
+    LoRom,
+    HiRom,
+    ExHiRom,
+}
+
+impl MapMode {
+    /// Where this wiring's header sits in the ROM file.
+    fn header_offset(self) -> usize {
+        match self {
+            MapMode::LoRom => 0x7fc0,
+            MapMode::HiRom => 0xffc0,
+            MapMode::ExHiRom => 0x40ffc0,
+        }
+    }
+}
+
+impl fmt::Display for MapMode {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            MapMode::LoRom => "LoROM",
+            MapMode::HiRom => "HiROM",
+            MapMode::ExHiRom => "ExHiROM",
+        })
+    }
+}
+
+/// The internal header, decoded. Offsets are from the start of the header ($xxC0).
+#[derive(Clone, Debug)]
+pub struct Header {
+    /// $C0-$D4: the game's name, 21 characters of plain text.
+    pub title: String,
+    /// $D5: the wiring byte. Bit 4 = FastROM; low bits = LoROM (0), HiROM (1), ExHiROM (5).
+    pub map_byte: u8,
+    /// $D6: what's in the cartridge: just ROM, ROM+RAM, ROM+RAM+battery, extra chips...
+    pub cart_type: u8,
+    /// $D7: ROM size is 1 KB << this.
+    pub rom_size_byte: u8,
+    /// $D8: save RAM size is 1 KB << this (0 = no save RAM).
+    pub sram_size_byte: u8,
+    /// $D9: which country the game was made for.
+    pub region: u8,
+    /// $DB: version number (0 = first release, 1 = "1.1"...).
+    pub version: u8,
+    /// $DC-$DD: checksum complement (should be checksum XOR $FFFF).
+    pub complement: u16,
+    /// $DE-$DF: the sum of every byte in the ROM.
+    pub checksum: u16,
+    /// The emulation-mode reset vector: where the game's code starts.
+    pub reset_vector: u16,
+}
+
+impl Header {
+    fn read(rom: &[u8], at: usize) -> Header {
+        let b = |i: usize| *rom.get(at + i).unwrap_or(&0);
+        let word = |i: usize| b(i) as u16 | (b(i + 1) as u16) << 8;
+        let title: String = (0..21)
+            .map(|i| b(i))
+            .map(|c| if (0x20..0x7f).contains(&c) { c as char } else { ' ' })
+            .collect();
+        Header {
+            title: title.trim_end().to_string(),
+            map_byte: b(0x15),
+            cart_type: b(0x16),
+            rom_size_byte: b(0x17),
+            sram_size_byte: b(0x18),
+            region: b(0x19),
+            version: b(0x1b),
+            complement: word(0x1c),
+            checksum: word(0x1e),
+            reset_vector: word(0x3c),
+        }
+    }
+
+    /// True if the game wants FastROM speed (the game still has to turn it on with MEMSEL).
+    pub fn fast_rom(&self) -> bool { self.map_byte & 0x10 != 0 }
+
+    /// Size of the save RAM in bytes, as the header says.
+    pub fn sram_bytes(&self) -> usize {
+        if self.sram_size_byte == 0 || self.sram_size_byte > 0x0c { 0 } else { 1024 << self.sram_size_byte }
+    }
+
+    /// The region as words. (Japan and a few others run at 60 Hz NTSC; Europe at 50 Hz PAL.)
+    pub fn region_name(&self) -> &'static str {
+        match self.region {
+            0x00 => "Japan",
+            0x01 => "USA / Canada",
+            0x02 => "Europe",
+            0x03 => "Sweden / Scandinavia",
+            0x04 => "Finland",
+            0x05 => "Denmark",
+            0x06 => "France",
+            0x07 => "Netherlands",
+            0x08 => "Spain",
+            0x09 => "Germany",
+            0x0a => "Italy",
+            0x0b => "China",
+            0x0c => "Indonesia",
+            0x0d => "Korea",
+            0x0e => "International",
+            0x0f => "Canada",
+            0x10 => "Brazil",
+            0x11 => "Australia",
+            _ => "Unknown",
+        }
+    }
+
+    /// PAL (50 Hz) consoles: Europe and friends.
+    pub fn is_pal(&self) -> bool {
+        matches!(self.region, 0x02..=0x0a | 0x0c | 0x11)
+    }
+}
+
+/// How believable it is that a real header lives at this spot. Higher = more believable.
+fn score_header(rom: &[u8], mode: MapMode) -> i32 {
+    let at = mode.header_offset();
+    if rom.len() < at + 0x40 { return i32::MIN; }
+    let h = Header::read(rom, at);
+    let mut score = 0;
+
+    // The checksum and its complement always add up to $FFFF in a real header.
+    if h.checksum.wrapping_add(h.complement) == 0xffff { score += 4; }
+    if h.checksum == checksum(rom) { score += 4; }
+
+    // The wiring byte should agree with where we found the header.
+    let wiring = h.map_byte & 0x0f;
+    let agrees = match mode {
+        MapMode::LoRom => matches!(wiring, 0x0 | 0x2 | 0x3),
+        MapMode::HiRom => wiring == 0x1 || wiring == 0xa,
+        MapMode::ExHiRom => wiring == 0x5,
+    };
+    if agrees { score += 3; }
+    if h.map_byte & 0xe0 == 0x20 { score += 1; }
+
+    // The game must start somewhere in the ROM half of bank 0 ($8000-$FFFF).
+    if h.reset_vector < 0x8000 { score -= 8; } else { score += 2; }
+
+    // Look at the first instruction the game would run. Real games usually start
+    // with SEI, CLC, SEP, REP, a jump... and never with BRK or a $FF byte.
+    let first_op = mode_rom_offset(mode, rom.len(), 0x00, h.reset_vector).and_then(|o| rom.get(o)).copied();
+    match first_op {
+        Some(0x78 | 0x18 | 0x38 | 0xc2 | 0xe2 | 0x4c | 0x5c | 0x9c | 0xa9 | 0xad | 0x20 | 0x22 | 0xfb) => score += 2,
+        Some(0x00 | 0x02 | 0xdb | 0x42 | 0xff) => score -= 4,
+        _ => {}
+    }
+
+    // Sensible sizes and a readable title.
+    if (0x07..=0x0d).contains(&h.rom_size_byte) { score += 1; }
+    if h.sram_size_byte <= 0x08 { score += 1; }
+    let title_bytes = &rom[at..at + 21];
+    if title_bytes.iter().all(|&c| (0x20..0x7f).contains(&c)) { score += 1; }
+    score
+}
+
+/// Add up every byte of the ROM the way the header's checksum does. If the ROM isn't a
+/// power-of-two size (like 3 MB = 2 MB + 1 MB chips), the smaller leftover part gets
+/// counted over again to fill out the size, just like it mirrors on real hardware.
+pub fn checksum(rom: &[u8]) -> u16 {
+    if rom.is_empty() { return 0; }
+    let full = rom.len().next_power_of_two();
+    let mut sum: u32 = 0;
+    for i in 0..full {
+        sum = sum.wrapping_add(rom[mirror(i, rom.len())] as u32);
+    }
+    sum as u16
+}
+
+/// Real cartridges are built from power-of-two sized chips. If a ROM is, say, 3 MB
+/// (a 2 MB chip and a 1 MB chip), then reads past the end of the smaller chip
+/// wrap around ("mirror") inside that chip. This turns any offset into a real one.
+pub fn mirror(offset: usize, size: usize) -> usize {
+    if size == 0 { return 0; }
+    let mut offset = offset;
+    let mut size = size;
+    let mut base = 0;
+    loop {
+        let span = size.next_power_of_two();
+        offset %= span;
+        if size == span || offset < span / 2 {
+            return base + offset;
+        }
+        // We're past the first (bigger) chip: move on to the next chip.
+        offset -= span / 2;
+        base += span / 2;
+        size -= span / 2;
+    }
+}
+
+/// Where a CPU address lands in the ROM file for a given wiring (None = not ROM).
+/// Used for the header check before the cart is fully built.
+fn mode_rom_offset(mode: MapMode, rom_len: usize, bank: u8, addr: u16) -> Option<usize> {
+    let bank = bank as usize;
+    let addr = addr as usize;
+    let raw = match mode {
+        MapMode::LoRom => {
+            // banks $40-$7D and $C0-$FF also show ROM at $0000-$7FFF on big LoROM games,
+            // except $70-$7D, $F0-$FF where save RAM lives.
+            if addr >= 0x8000 || (bank & 0x7f >= 0x40 && bank & 0x7f < 0x70) {
+                ((bank & 0x7f) << 15) | (addr & 0x7fff)
+            } else {
+                return None;
+            }
+        }
+        MapMode::HiRom => {
+            if addr >= 0x8000 || bank & 0x7f >= 0x40 {
+                ((bank & 0x3f) << 16) | addr
+            } else {
+                return None;
+            }
+        }
+        MapMode::ExHiRom => {
+            if addr >= 0x8000 || bank & 0x7f >= 0x40 {
+                // Banks $80-$FF are the first 4 MB; banks $00-$7D are the rest.
+                let upper = if bank & 0x80 != 0 { 0 } else { 0x40_0000 };
+                upper | ((bank & 0x3f) << 16) | addr
+            } else {
+                return None;
+            }
+        }
+    };
+    Some(mirror(raw, rom_len))
+}
+
+pub struct Cart {
+    pub rom: Vec<u8>,
+    /// Battery-backed save RAM (empty if the game has none).
+    pub sram: Vec<u8>,
+    pub map: MapMode,
+    pub header: Header,
+    /// True if the file had a 512-byte "copier header" in front (we throw it away).
+    pub had_copier_header: bool,
+}
+
+impl Cart {
+    /// Build a cartridge from the bytes of a .sfc or .smc file.
+    pub fn from_bytes(mut data: Vec<u8>) -> Result<Cart, String> {
+        // Old copier devices added 512 bytes of their own in front. Real ROMs are a
+        // whole number of kilobytes, so a leftover 512 means the junk is there.
+        let had_copier_header = data.len() % 1024 == 512;
+        if had_copier_header { data.drain(..512); }
+        if data.len() < 0x8000 {
+            return Err(format!("too small to be a SNES game ({} bytes)", data.len()));
+        }
+
+        let mut best = MapMode::LoRom;
+        let mut best_score = i32::MIN;
+        for mode in [MapMode::LoRom, MapMode::HiRom, MapMode::ExHiRom] {
+            // ExHiROM only makes sense for games bigger than 4 MB.
+            if mode == MapMode::ExHiRom && data.len() <= 0x40_0000 { continue; }
+            let s = score_header(&data, mode);
+            if s > best_score {
+                best_score = s;
+                best = mode;
+            }
+        }
+        let header = Header::read(&data, best.header_offset());
+        let sram = vec![0xff; header.sram_bytes()];
+        Ok(Cart { rom: data, sram, map: best, header, had_copier_header })
+    }
+
+    pub fn load(path: &std::path::Path) -> Result<Cart, String> {
+        let data = std::fs::read(path).map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
+        Cart::from_bytes(data)
+    }
+
+    /// Does the checksum in the header match the ROM? (A mismatch can mean a bad dump or a hack.)
+    pub fn checksum_ok(&self) -> bool { checksum(&self.rom) == self.header.checksum }
+
+    /// Where a CPU address lands in the ROM (None = not ROM).
+    pub fn rom_offset(&self, bank: u8, addr: u16) -> Option<usize> {
+        mode_rom_offset(self.map, self.rom.len(), bank, addr)
+    }
+
+    /// Where a CPU address lands in save RAM (None = not save RAM).
+    pub fn sram_offset(&self, bank: u8, addr: u16) -> Option<usize> {
+        if self.sram.is_empty() { return None; }
+        let b = bank as usize & 0x7f;
+        let a = addr as usize;
+        let raw = match self.map {
+            // LoROM: banks $70-$7D (and $F0-$FF) at $0000-$7FFF
+            MapMode::LoRom => {
+                if (0x70..0x7e).contains(&b) && a < 0x8000 { ((b & 0x0f) << 15) | a } else { return None; }
+            }
+            // HiROM / ExHiROM: banks $20-$3F (and $A0-$BF) at $6000-$7FFF, 8 KB per bank
+            MapMode::HiRom | MapMode::ExHiRom => {
+                if (0x20..0x40).contains(&b) && (0x6000..0x8000).contains(&a) {
+                    ((b & 0x1f) << 13) | (a - 0x6000)
+                } else {
+                    return None;
+                }
+            }
+        };
+        Some(mirror(raw, self.sram.len()))
+    }
+
+    /// The CPU reads from the cartridge. None = nothing answered (open bus).
+    pub fn read(&self, bank: u8, addr: u16) -> Option<u8> {
+        if let Some(o) = self.sram_offset(bank, addr) { return Some(self.sram[o]); }
+        self.rom_offset(bank, addr).map(|o| self.rom[o])
+    }
+
+    /// The CPU writes to the cartridge. Only save RAM can be written.
+    pub fn write(&mut self, bank: u8, addr: u16, value: u8) {
+        if let Some(o) = self.sram_offset(bank, addr) { self.sram[o] = value; }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Make a fake ROM with a believable header for the given wiring.
+    fn fake_rom(size: usize, mode: MapMode) -> Vec<u8> {
+        let mut rom = vec![0u8; size];
+        let at = mode.header_offset();
+        rom[at..at + 21].copy_from_slice(b"MODE7 TEST CART      ");
+        rom[at + 0x15] = match mode { MapMode::LoRom => 0x20, MapMode::HiRom => 0x21, MapMode::ExHiRom => 0x25 };
+        rom[at + 0x17] = 0x0c;
+        rom[at + 0x18] = 0x03; // 8 KB of save RAM
+        rom[at + 0x19] = 0x01;
+        // Reset vector $8000, and put SEI there (the reset vector is in bank 0).
+        rom[at + 0x3c] = 0x00;
+        rom[at + 0x3d] = 0x80;
+        let start = mode_rom_offset(mode, size, 0, 0x8000).unwrap();
+        rom[start] = 0x78;
+        // The checksum bytes themselves get counted too. A checksum and its complement
+        // always add up to $1FE, so put in a placeholder pair that adds up the same first.
+        rom[at + 0x1c..at + 0x20].copy_from_slice(&[0xff, 0xff, 0x00, 0x00]);
+        let sum = checksum(&rom);
+        rom[at + 0x1c] = !sum as u8;
+        rom[at + 0x1d] = (!sum >> 8) as u8;
+        rom[at + 0x1e] = sum as u8;
+        rom[at + 0x1f] = (sum >> 8) as u8;
+        rom
+    }
+
+    #[test]
+    fn detects_each_map_mode() {
+        for (size, mode) in [(0x10_0000, MapMode::LoRom), (0x20_0000, MapMode::HiRom), (0x60_0000, MapMode::ExHiRom)] {
+            let cart = Cart::from_bytes(fake_rom(size, mode)).unwrap();
+            assert_eq!(cart.map, mode);
+            assert_eq!(cart.header.title, "MODE7 TEST CART");
+            assert_eq!(cart.sram.len(), 8192);
+            assert!(cart.checksum_ok(), "{mode}");
+        }
+    }
+
+    #[test]
+    fn strips_copier_header() {
+        let mut data = vec![0xaa; 512];
+        data.extend(fake_rom(0x8_0000, MapMode::LoRom));
+        let cart = Cart::from_bytes(data).unwrap();
+        assert!(cart.had_copier_header);
+        assert_eq!(cart.rom.len(), 0x8_0000);
+        assert_eq!(cart.map, MapMode::LoRom);
+    }
+
+    #[test]
+    fn mirroring_of_odd_sizes() {
+        // 3 MB = 2 MB chip + 1 MB chip. The 4th MB repeats the 1 MB chip.
+        let size = 0x30_0000;
+        assert_eq!(mirror(0x10_0000, size), 0x10_0000);
+        assert_eq!(mirror(0x28_0000, size), 0x28_0000);
+        assert_eq!(mirror(0x38_0000, size), 0x28_0000);
+        assert_eq!(mirror(0x40_0000, size), 0);
+        // power-of-two sizes just wrap
+        assert_eq!(mirror(0x9_0000, 0x8_0000), 0x1_0000);
+    }
+
+    #[test]
+    fn lorom_and_hirom_addresses() {
+        let lo = Cart::from_bytes(fake_rom(0x20_0000, MapMode::LoRom)).unwrap();
+        assert_eq!(lo.rom_offset(0x00, 0x8000), Some(0));
+        assert_eq!(lo.rom_offset(0x01, 0x8000), Some(0x8000));
+        assert_eq!(lo.rom_offset(0x80, 0xffff), Some(0x7fff));
+        assert_eq!(lo.rom_offset(0x00, 0x7fff), None);
+        assert_eq!(lo.sram_offset(0x70, 0x0000), Some(0));
+        assert_eq!(lo.sram_offset(0x70, 0x2000), Some(0)); // 8 KB mirrors
+
+        let hi = Cart::from_bytes(fake_rom(0x20_0000, MapMode::HiRom)).unwrap();
+        assert_eq!(hi.rom_offset(0xc0, 0x0000), Some(0));
+        assert_eq!(hi.rom_offset(0x00, 0x8000), Some(0x8000));
+        assert_eq!(hi.rom_offset(0x41, 0x1234), Some(0x1_1234));
+        assert_eq!(hi.sram_offset(0x20, 0x6000), Some(0));
+        assert_eq!(hi.sram_offset(0x00, 0x6000), None);
+    }
+}
