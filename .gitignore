@@ -7,3 +7,5 @@
 *.smc
 *.SFC
 *.SMC
+# downloaded test ROMs (PeterLemon, undisbeliever...): fetched, not committed
+/tests/roms/
