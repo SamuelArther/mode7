@@ -690,6 +690,7 @@ impl Ppu {
         // 2. Mix them, pixel by pixel.
         let order = if mode == 1 && self.bg3_priority { ORDER_MODE1_BG3_TOP } else { ORDER[mode] };
         let fixed = self.fixed[0] as u16 | (self.fixed[1] as u16) << 5 | (self.fixed[2] as u16) << 10;
+        let mut prev_main = None;
         for x in 0..256 {
             let win = self.windows_at(x as u8);
             let main_on = self.tm & !(self.tmw & win);
@@ -705,8 +706,18 @@ impl Ppu {
             if hires {
                 // The sub screen's half-pixel uses color 0 as its backdrop in hires.
                 let sub_color = if sub.0 == BACKDROP { self.cgram[0] } else { sub.1 };
-                out[x * 2] = self.to_rgb(sub_color);
+                // The sub half-pixel gets color math too, but mixed with the main screen
+                // pixel just before it (it's half a pixel behind). Worked out from
+                // PeterLemon's pseudo-hires test screenshots. The very first one is left alone.
+                let mixed = match prev_main {
+                    Some((pl, pc, pm, pw)) if self.math_applies(pl, pm, pw) => {
+                        self.color_math(pl, pc, pm, (0, sub_color, false), pw, fixed)
+                    }
+                    _ => sub_color,
+                };
+                out[x * 2] = self.to_rgb(mixed);
                 out[x * 2 + 1] = px;
+                prev_main = Some((main.0, main_color, main.2, math_win));
             } else {
                 out[x * 2] = px;
                 out[x * 2 + 1] = px;
@@ -753,15 +764,8 @@ impl Ppu {
         bits
     }
 
-    /// Color math: mix the main screen pixel with the sub screen pixel (or fixed color).
-    fn color_math(&self, layer: u8, main: u16, obj_math: bool, sub: (u8, u16, bool), math_win: bool, fixed: u16) -> u16 {
-        // $2130 bits 6-7: make the main screen black (never / outside window / inside / always).
-        let black = match self.cgwsel >> 6 {
-            0 => false,
-            1 => !math_win,
-            2 => math_win,
-            _ => true,
-        };
+    /// Is color math switched on for this main screen pixel?
+    fn math_applies(&self, layer: u8, obj_math: bool, math_win: bool) -> bool {
         // $2130 bits 4-5: where math is allowed (always / inside window / outside / never).
         let region = match (self.cgwsel >> 4) & 3 {
             0 => true,
@@ -775,8 +779,20 @@ impl Ppu {
             BACKDROP => self.cgadsub & 0x20 != 0,
             l => self.cgadsub & (1 << l) != 0,
         };
+        region && layer_ok
+    }
+
+    /// Color math: mix the main screen pixel with the sub screen pixel (or fixed color).
+    fn color_math(&self, layer: u8, main: u16, obj_math: bool, sub: (u8, u16, bool), math_win: bool, fixed: u16) -> u16 {
+        // $2130 bits 6-7: make the main screen black (never / outside window / inside / always).
+        let black = match self.cgwsel >> 6 {
+            0 => false,
+            1 => !math_win,
+            2 => math_win,
+            _ => true,
+        };
         let main = if black { 0 } else { main };
-        if !(region && layer_ok) { return main; }
+        if !self.math_applies(layer, obj_math, math_win) { return main; }
 
         // What to mix with: the sub screen (if $2130 bit 1), else the fixed color.
         // A see-through sub screen shows the fixed color, and then "half" is skipped.
@@ -844,8 +860,13 @@ impl Ppu {
         let line = if b.mosaic { self.mosaic_y } else { y } as usize;
         // Hires + interlace shows 448 different lines: this field's lines are every other one.
         let ybase = if hires_bg && self.interlace() { line * 2 + self.field as usize } else { line };
-        // Mosaic blocks are counted in full pixels, even in hires.
-        let block = if b.mosaic { self.mosaic_size as usize } else { 1 } * if hires_bg { 2 } else { 1 };
+        // Mosaic blocks are counted in full pixels, even in hires (so in hires, even the
+        // smallest mosaic size makes blocks 2 half-pixels wide).
+        let block = match (b.mosaic, hires_bg) {
+            (false, _) => 1,
+            (true, false) => self.mosaic_size as usize,
+            (true, true) => self.mosaic_size as usize * 2,
+        };
         let words_per_tile = bpp as usize * 4;
         let palette_base = if mode == 0 { i * 32 } else { 0 };
         let direct = bpp == 8 && self.cgwsel & 1 != 0;
