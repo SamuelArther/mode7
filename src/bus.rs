@@ -168,11 +168,12 @@ impl Bus {
                 0x4017 => return Some((self.mdr & 0xe0) | 0x1c | self.joy.read_port(1)),
                 0x4200..=0x421f => return self.io_read(a),
                 0x4300..=0x437f => return self.dma[((a >> 4) & 7) as usize].read(a & 0xf),
-                0x2000..=0x5fff => return None,
+                // Nothing on the console here, but a cartridge chip may have registers here.
+                0x2000..=0x5fff => return self.cart.cpu_read(bank, a, self.master_clock),
                 _ => {}
             }
         }
-        self.cart.read(bank, a)
+        self.cart.cpu_read(bank, a, self.master_clock)
     }
 
     /// Write to whatever answers at this address.
@@ -190,11 +191,11 @@ impl Bus {
                 0x4016 => { self.joy.write_strobe(value); return; }
                 0x4200..=0x421f => { self.io_write(a, value); return; }
                 0x4300..=0x437f => { self.dma[((a >> 4) & 7) as usize].write(a & 0xf, value); return; }
-                0x2000..=0x5fff => return,
+                0x2000..=0x5fff => { self.cart.cpu_write(bank, a, value, self.master_clock); return; }
                 _ => {}
             }
         }
-        self.cart.write(bank, a, value);
+        self.cart.cpu_write(bank, a, value, self.master_clock);
     }
 
     // ---------- the B-bus ($2100-$21FF) ----------

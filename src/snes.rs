@@ -29,7 +29,9 @@ impl Snes {
             self.bus.timing.nmi_request = false;
             self.cpu.nmi_pending = true;
         }
-        self.cpu.irq_line = self.bus.irq_flag;
+        // Let the cartridge's extra chip (if any) catch up; it can pull the IRQ wire too.
+        self.bus.cart.run_chip(self.bus.master_clock);
+        self.cpu.irq_line = self.bus.irq_flag || self.bus.cart.chip_irq();
         // Let the sound computer catch up.
         self.bus.apu.run_until(self.bus.master_clock);
     }
@@ -56,6 +58,7 @@ impl Snes {
         b.ppu.force_blank = true;
         self.cpu.nmi_pending = false;
         self.cpu.irq_line = false;
+        self.bus.cart.reset_chip();
         self.cpu.reset(&mut self.bus);
     }
 

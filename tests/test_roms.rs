@@ -24,7 +24,6 @@ const MAX_FRAMES: u64 = 700;
 
 /// ROMs that need hardware we don't have yet (they're listed as SKIP).
 const NEEDS_OTHER_HARDWARE: &[(&str, &str)] = &[
-    ("/CHIP/GSU/", "Super FX chip"),
     ("/MSU/", "MSU-1 (needs extra data files)"),
     ("/XBandKeyboard/", "XBand keyboard"),
     // These show whatever the tester had steered to with the controller when the
@@ -40,6 +39,7 @@ const NOTES: &[(&str, &str)] = &[
     ("LZ77WRAMGFX.sfc", "the .png is the original picture, not a screenshot (more colors than the ROM has)"),
     ("InterlaceMoogle.sfc", "the .png is the original picture, not a screenshot (more colors than the ROM has)"),
     ("InterlaceFont.sfc", "the screenshot's text sits 9 half-lines lower than every other interlace test"),
+    ("256x192PlotPixel.sfc", "the screenshot's picture starts 2 lines higher than the PlotLine/FillPoly 192 ones, which run the same CPU code"),
 ];
 
 /// Some demos need a button held to reach the screen in their screenshot.
@@ -84,6 +84,26 @@ const MUST_PASS: &[&str] = &[
     "StarWars.sfc", "MosaicMode3.sfc", "MosaicMode5.sfc",
     "Rings.sfc", "WindowHDMA.sfc", "PlotLineMode7.sfc",
     "PlotPixelMode7.sfc",
+    // Super FX (src/superfx.rs)
+    "GSU2BPP256x128FillPoly.sfc", "GSU2BPP256x128PlotLine.sfc", "GSU2BPP256x128PlotPixel.sfc",
+    "GSU2BPP256x160FillPoly.sfc", "GSU2BPP256x160PlotLine.sfc", "GSU2BPP256x160PlotPixel.sfc",
+    "GSU2BPP256x192FillPoly.sfc", "GSU2BPP256x192PlotLine.sfc", "GSU4BPP256x128FillPoly.sfc",
+    "GSU4BPP256x128PlotLine.sfc", "GSU4BPP256x128PlotPixel.sfc", "GSU4BPP256x160FillPoly.sfc",
+    "GSU4BPP256x160PlotLine.sfc", "GSU4BPP256x160PlotPixel.sfc", "GSU4BPP256x192FillPoly.sfc",
+    "GSU4BPP256x192PlotLine.sfc", "GSU8BPP256x128FillPoly.sfc", "GSU8BPP256x128PlotLine.sfc",
+    "GSU8BPP256x128PlotPixel.sfc", "GSU8BPP256x160FillPoly.sfc", "GSU8BPP256x160PlotLine.sfc",
+    "GSU8BPP256x160PlotPixel.sfc", "GSU8BPP256x192FillPoly.sfc", "GSU8BPP256x192PlotLine.sfc",
+    "GSUADC.sfc", "GSUADD.sfc", "GSUAND.sfc",
+    "GSUASR.sfc", "GSUBIC.sfc", "GSUCACHEINJECT.sfc",
+    "GSUCMP.sfc", "GSUDEC.sfc", "GSUDIV2.sfc",
+    "GSUFMULT.sfc", "GSUHIB.sfc", "GSUIBT.sfc",
+    "GSUINC.sfc", "GSUIWT.sfc", "GSULMULT.sfc",
+    "GSULOB.sfc", "GSULSR.sfc", "GSUMERGE.sfc",
+    "GSUMOVE.sfc", "GSUMOVES.sfc", "GSUMULT.sfc",
+    "GSUNOT.sfc", "GSUOR.sfc", "GSUROL.sfc",
+    "GSUROR.sfc", "GSUSBC.sfc", "GSUSEX.sfc",
+    "GSUSUB.sfc", "GSUSWAP.sfc", "GSUUMULT.sfc",
+    "GSUXOR.sfc",
 ];
 
 fn find_roms(dir: &Path, out: &mut Vec<PathBuf>) {

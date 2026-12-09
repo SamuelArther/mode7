@@ -10,8 +10,12 @@
 //! - LoROM: the ROM shows up in 32 KB pieces at $8000-$FFFF of each bank. Header at file offset $7FC0.
 //! - HiROM: the ROM shows up in full 64 KB banks. Header at $FFC0.
 //! - ExHiROM: HiROM stretched past 4 MB (Tales of Phantasia, Star Ocean). Header at $40FFC0.
+//!
+//! Some cartridges also have an extra chip inside (a "coprocessor") that helps the SNES out.
+//! The header's cartridge type byte says which one; see `Chip`.
 
 use std::fmt;
+use crate::superfx::{self, SuperFx};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MapMode {
@@ -237,14 +241,35 @@ fn mode_rom_offset(mode: MapMode, rom_len: usize, bank: u8, addr: u16) -> Option
     Some(mirror(raw, rom_len))
 }
 
+/// An extra chip inside the cartridge.
+pub enum Chip {
+    None,
+    /// The Super FX / GSU (Star Fox, Stunt Race FX, Vortex, Dirt Trax FX, Doom,
+    /// Yoshi's Island, Winter Gold). Its RAM is the cartridge's `sram`.
+    SuperFx(Box<SuperFx>),
+}
+
+/// Which chip the header asks for. The cartridge type byte ($FFD6) has the chip in its top
+/// 4 bits when the bottom 4 bits are 3 or more ($x3-$xA = "ROM + chip + ...").
+fn chip_kind(header: &Header) -> Option<&'static str> {
+    if header.cart_type & 0x0f < 3 { return None; }
+    match header.cart_type >> 4 {
+        0x1 => Some("Super FX"),
+        _ => None,
+    }
+}
+
 pub struct Cart {
     pub rom: Vec<u8>,
-    /// Battery-backed save RAM (empty if the game has none).
+    /// Battery-backed save RAM (empty if the game has none). For a Super FX game this is
+    /// the Game Pak RAM the chip draws into.
     pub sram: Vec<u8>,
     pub map: MapMode,
     pub header: Header,
     /// True if the file had a 512-byte "copier header" in front (we throw it away).
     pub had_copier_header: bool,
+    /// The extra chip, if there is one.
+    pub chip: Chip,
 }
 
 impl Cart {
@@ -270,8 +295,27 @@ impl Cart {
             }
         }
         let header = Header::read(&data, best.header_offset());
-        let sram = vec![0xff; header.sram_bytes()];
-        Ok(Cart { rom: data, sram, map: best, header, had_copier_header })
+        let mut sram = vec![0xff; header.sram_bytes()];
+        let mut chip = Chip::None;
+        if chip_kind(&header) == Some("Super FX") && best == MapMode::LoRom {
+            // The RAM size is in the "extended header" just before the normal one ($FFBD).
+            // Star Fox doesn't have one; it has 32 KB.
+            let ext = data[best.header_offset() - 3];
+            let bytes = if (1..=7).contains(&ext) { 1024 << ext } else { 0x8000 };
+            sram = vec![0; bytes];
+            // Games bigger than 1 MB use the GSU-2 (version 4); the rest the first chips.
+            let version = if data.len() > 0x10_0000 { 4 } else { 1 };
+            chip = Chip::SuperFx(Box::new(SuperFx::new(version)));
+        }
+        Ok(Cart { rom: data, sram, map: best, header, had_copier_header, chip })
+    }
+
+    /// The name of the extra chip, or None.
+    pub fn chip_name(&self) -> Option<&'static str> {
+        match self.chip {
+            Chip::None => None,
+            Chip::SuperFx(_) => Some("Super FX"),
+        }
     }
 
     pub fn load(path: &std::path::Path) -> Result<Cart, String> {
@@ -318,6 +362,84 @@ impl Cart {
     /// The CPU writes to the cartridge. Only save RAM can be written.
     pub fn write(&mut self, bank: u8, addr: u16, value: u8) {
         if let Some(o) = self.sram_offset(bank, addr) { self.sram[o] = value; }
+    }
+
+    // ---------- the cartridge as the running console sees it (chips included) ----------
+
+    /// Let the extra chip run until master clock `now`.
+    pub fn run_chip(&mut self, now: u64) {
+        match &mut self.chip {
+            Chip::None => {}
+            Chip::SuperFx(fx) => fx.run_until(&mut superfx::Mem { rom: &self.rom, ram: &mut self.sram }, now),
+        }
+    }
+
+    /// Is the extra chip pulling the SNES's IRQ wire?
+    pub fn chip_irq(&self) -> bool {
+        match &self.chip {
+            Chip::None => false,
+            Chip::SuperFx(fx) => fx.irq_line(),
+        }
+    }
+
+    /// The reset button resets the extra chip too.
+    pub fn reset_chip(&mut self) {
+        match &mut self.chip {
+            Chip::None => {}
+            Chip::SuperFx(fx) => fx.reset(),
+        }
+    }
+
+    /// The CPU (or DMA) reads from the cartridge at master clock `now`. Addresses
+    /// $2000-$5FFF of the system banks come here too, for chips that put registers there.
+    pub fn cpu_read(&mut self, bank: u8, addr: u16, now: u64) -> Option<u8> {
+        if matches!(self.chip, Chip::None) { return self.read(bank, addr); }
+        self.run_chip(now);
+        match &mut self.chip {
+            Chip::None => None,
+            Chip::SuperFx(fx) => {
+                let b = bank & 0x7f;
+                let ram_at = |offset: usize, ram: &[u8]| ram.get(mirror(offset, ram.len())).copied();
+                let rom_at = |offset: usize, fx: &SuperFx, rom: &[u8]| {
+                    // While the chip owns the ROM, the SNES sees stand-in numbers instead.
+                    Some(if fx.snes_has_rom() { rom[mirror(offset, rom.len())] } else { SuperFx::rom_stand_in(addr) })
+                };
+                match (b, addr) {
+                    (0x00..=0x3f, 0x3000..=0x34ff) => fx.snes_read(addr),
+                    (0x00..=0x3f, 0x6000..=0x7fff) if fx.snes_has_ram() => ram_at(addr as usize - 0x6000, &self.sram),
+                    (0x00..=0x3f, 0x8000..=0xffff) => rom_at((b as usize) << 15 | (addr as usize & 0x7fff), fx, &self.rom),
+                    (0x40..=0x5f, _) => rom_at(((b as usize) & 0x1f) << 16 | addr as usize, fx, &self.rom),
+                    (0x70..=0x71, _) if fx.snes_has_ram() => ram_at(((b as usize) & 1) << 16 | addr as usize, &self.sram),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    /// The CPU (or DMA) writes to the cartridge at master clock `now`.
+    pub fn cpu_write(&mut self, bank: u8, addr: u16, value: u8, now: u64) {
+        if matches!(self.chip, Chip::None) { return self.write(bank, addr, value); }
+        self.run_chip(now);
+        match &mut self.chip {
+            Chip::None => {}
+            Chip::SuperFx(fx) => {
+                let b = bank & 0x7f;
+                let ram_len = self.sram.len();
+                let ram_slot = match (b, addr) {
+                    (0x00..=0x3f, 0x3000..=0x34ff) => {
+                        fx.snes_write(&superfx::Mem { rom: &self.rom, ram: &mut [] }, addr, value);
+                        None
+                    }
+                    (0x00..=0x3f, 0x6000..=0x7fff) => Some(addr as usize - 0x6000),
+                    (0x70..=0x71, _) => Some(((b as usize) & 1) << 16 | addr as usize),
+                    _ => None,
+                };
+                if let Some(offset) = ram_slot
+                    && fx.snes_has_ram() && ram_len > 0 {
+                    self.sram[mirror(offset, ram_len)] = value;
+                }
+            }
+        }
     }
 }
 

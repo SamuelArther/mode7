@@ -16,5 +16,6 @@ pub mod png;
 pub mod ppu;
 pub mod snes;
 pub mod spc700;
+pub mod superfx;
 pub mod timing;
 pub mod wav;
