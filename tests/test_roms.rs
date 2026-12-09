@@ -27,6 +27,19 @@ const NEEDS_OTHER_HARDWARE: &[(&str, &str)] = &[
     ("/CHIP/GSU/", "Super FX chip"),
     ("/MSU/", "MSU-1 (needs extra data files)"),
     ("/XBandKeyboard/", "XBand keyboard"),
+    // These show whatever the tester had steered to with the controller when the
+    // screenshot was taken, so we can't know which buttons to press.
+    ("/RotZoom/", "screenshot depends on controller input"),
+    ("/WindowMultiHDMA/", "screenshot depends on controller input"),
+    ("/InterlaceScroll/", "screenshot depends on controller input"),
+    ("/MonsterFarmJump/", "screenshot is from gameplay (needs controller input)"),
+];
+
+/// Known reasons a ROM doesn't match, printed next to the result.
+const NOTES: &[(&str, &str)] = &[
+    ("LZ77WRAMGFX.sfc", "the .png is the original picture, not a screenshot (more colors than the ROM has)"),
+    ("InterlaceMoogle.sfc", "the .png is the original picture, not a screenshot (more colors than the ROM has)"),
+    ("InterlaceFont.sfc", "the screenshot's text sits 9 half-lines lower than every other interlace test"),
 ];
 
 /// Some demos need a button held to reach the screen in their screenshot.
@@ -185,10 +198,11 @@ fn run_one(rom: &Path, root: &Path, out_dir: &Path) -> Outcome {
         } else {
             String::new()
         };
+        let note = NOTES.iter().find(|(n, _)| name.ends_with(n)).map_or(String::new(), |(_, why)| format!(" [{why}]"));
         Outcome {
             name,
             status: "FAIL",
-            detail: format!("{diff} of {total} pixels differ ({:.2}%) at best, frame {frame}{size_note}", diff as f64 * 100.0 / total as f64),
+            detail: format!("{diff} of {total} pixels differ ({:.2}%) at best, frame {frame}{size_note}{note}", diff as f64 * 100.0 / total as f64),
         }
     }
 }
