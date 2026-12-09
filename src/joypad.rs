@@ -254,5 +254,20 @@ mod tests {
 impl crate::state::Save for Joypads {
     fn state(&mut self, s: &mut crate::state::State) {
         crate::save_fields!(s, self, buttons, connected, strobe, shift, auto_result, auto_before, auto_start);
+        if let Some(kb) = &mut self.xband_keyboard {
+            s.sub("xband_keyboard", kb);
+        }
+    }
+}
+
+// The XBand keyboard's transfer in progress, and the scancodes still waiting.
+impl crate::state::Save for XbandKeyboard {
+    fn state(&mut self, s: &mut crate::state::State) {
+        let mut queue: Vec<u8> = self.queue.iter().copied().collect();
+        s.val("queue", &mut queue);
+        if !s.is_saving() {
+            self.queue = queue.into();
+        }
+        crate::save_fields!(s, self, sending, count, iobit);
     }
 }

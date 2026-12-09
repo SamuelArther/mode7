@@ -183,3 +183,19 @@ fn refuses_a_state_from_another_game() {
     assert!(c.load_state(&state[..state.len() / 2]).is_err());
     assert_eq!(c.cpu.pc, pc);
 }
+
+#[test]
+fn the_xband_keyboard_is_saved_and_loaded() {
+    // Scancodes typed but not read yet are part of the state (they change what the game reads).
+    let mut a = Snes::new(Cart::from_bytes(sound_rom()).unwrap());
+    a.run_frame();
+    let mut kb = joypad::XbandKeyboard::new();
+    kb.type_codes(&[0x1c, 0x32]);
+    a.bus.joy.xband_keyboard = Some(kb);
+    let saved = a.save_state();
+    let mut b = Snes::new(Cart::from_bytes(sound_rom()).unwrap());
+    b.bus.joy.xband_keyboard = Some(joypad::XbandKeyboard::new());
+    b.load_state(&saved).unwrap();
+    assert_eq!(b.bus.joy.xband_keyboard.as_ref().unwrap().queue, [0x1c, 0x32]);
+    assert!(b.save_state() == saved, "the loaded console saves the same state back");
+}
