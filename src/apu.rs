@@ -27,11 +27,15 @@ pub static IPL_ROM: [u8; 64] = [
 ];
 
 /// SPC700 cycles per SNES master clock cycle, as a fraction (top, bottom): the APU's
-/// 1.024 MHz over the master clock.
-/// NTSC master clock: 236.25 MHz / 11 = 21.477 MHz. 1,024,000 x 11 / 236,250,000 = 5632 / 118125.
-const NTSC_RATIO: (i64, i64) = (5632, 118125);
-/// PAL master clock: 21.28137 MHz. 1,024,000 / 21,281,370 = 102400 / 2128137.
-const PAL_RATIO: (i64, i64) = (102400, 2128137);
+/// clock over the master clock.
+/// The APU has its own crystal. On paper it's 24.576 MHz (= 32000 samples a second), but
+/// real consoles run it fast, about 24.607 MHz = 32040 samples a second (measured on lots of
+/// real SNESes), so music plays at the same speed against the picture as on hardware.
+/// SPC700 clock = 32040 x 32 = 1,025,280 Hz.
+/// NTSC master clock: 236.25 MHz / 11. 1,025,280 x 11 / 236,250,000 = 15664 / 328125.
+const NTSC_RATIO: (i64, i64) = (15664, 328125);
+/// PAL master clock: 21.28137 MHz. 1,025,280 / 21,281,370 = 34176 / 709379.
+const PAL_RATIO: (i64, i64) = (34176, 709379);
 
 /// How many extra cycles each wait-state setting in TEST adds to a memory access.
 const WAIT_CYCLES: [u8; 4] = [0, 1, 4, 9];
@@ -523,12 +527,12 @@ mod tests {
     fn catches_up_with_master_clock() {
         let mut apu = apu_with_program(&[0x2f, 0xfe]);
         let start = apu.bus.cycles;
-        // One second of SNES time (NTSC master clock) is 1,024,000 SPC700 cycles.
+        // One second of SNES time (NTSC master clock) is 1,025,280 SPC700 cycles (real APU crystal).
         apu.run_until(21_477_273);
         let ran = apu.bus.cycles - start;
-        assert!((1_023_990..=1_024_010).contains(&ran), "ran {ran}");
-        // ...and makes 32,000 stereo samples.
+        assert!((1_025_270..=1_025_290).contains(&ran), "ran {ran}");
+        // ...and makes 32,040 stereo samples.
         let samples = apu.take_samples();
-        assert!((31_990 * 2..=32_010 * 2).contains(&samples.len()), "{}", samples.len());
+        assert!((32_030 * 2..=32_050 * 2).contains(&samples.len()), "{}", samples.len());
     }
 }
