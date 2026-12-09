@@ -99,6 +99,11 @@ pub struct Cpu {
     pub nmi_pending: bool,
     /// The IRQ wire is being held active by something.
     pub irq_line: bool,
+    /// The I flag as the interrupt check sees it. Usually the same as I, but CLI, SEI, PLP,
+    /// REP and SEP change I in their very last cycle, AFTER the CPU has already looked at
+    /// the interrupt wires (that happens just before the last cycle, anomie's timing doc).
+    /// So right after a CLI, one more instruction runs before a waiting IRQ is taken.
+    pub irq_blocked: bool,
 }
 
 impl Default for Cpu {
@@ -115,6 +120,7 @@ impl Cpu {
             e: true,
             waiting: false, stopped: false,
             nmi_pending: false, irq_line: false,
+            irq_blocked: true,
         }
     }
 
@@ -133,6 +139,7 @@ impl Cpu {
         let lo = bus.read_vector(0xfffc) as u16;
         let hi = bus.read_vector(0xfffd) as u16;
         self.pc = hi << 8 | lo;
+        self.irq_blocked = true;
     }
 
     // ---------- flag helpers ----------
@@ -432,14 +439,19 @@ impl Cpu {
         if self.nmi_pending {
             self.nmi_pending = false;
             self.hardware_interrupt(bus, Interrupt::Nmi);
+            self.irq_blocked = self.flag(FLAG_I);
             return;
         }
-        if self.irq_line && !self.flag(FLAG_I) {
+        if self.irq_line && !self.irq_blocked {
             self.hardware_interrupt(bus, Interrupt::Irq);
+            self.irq_blocked = self.flag(FLAG_I);
             return;
         }
+        let old_i = self.flag(FLAG_I);
         let opcode = self.fetch(bus);
         self.execute(bus, opcode);
+        // CLI / SEI / PLP / REP / SEP: the interrupt check already happened with the old I.
+        self.irq_blocked = if matches!(opcode, 0x58 | 0x78 | 0x28 | 0xc2 | 0xe2) { old_i } else { self.flag(FLAG_I) };
     }
 
     // ---------- the math ----------
@@ -1138,6 +1150,7 @@ mod tests {
         let mut ram = ram_with_vectors();
         let mut cpu = Cpu::new();
         cpu.set_p(FLAG_M | FLAG_X); // I = 0 so IRQs are allowed
+        cpu.irq_blocked = false;
         cpu.pc = 0x8000;
         cpu.irq_line = true;
         cpu.step(&mut ram);
@@ -1184,6 +1197,6 @@ mod tests {
 // (The SA-1's CPU uses this too.)
 impl crate::state::Save for Cpu {
     fn state(&mut self, s: &mut crate::state::State) {
-        crate::save_fields!(s, self, a, x, y, s, d, pc, pbr, dbr, p, e, waiting, stopped, nmi_pending, irq_line);
+        crate::save_fields!(s, self, a, x, y, s, d, pc, pbr, dbr, p, e, waiting, stopped, nmi_pending, irq_line, irq_blocked);
     }
 }

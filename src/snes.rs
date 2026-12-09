@@ -27,15 +27,17 @@ impl Snes {
     /// Run one CPU instruction (or one interrupt, or one sleeping cycle).
     pub fn step(&mut self) {
         self.cpu.step(&mut self.bus);
-        // Hand the interrupt wires over to the CPU. It looks at them before its next
-        // instruction. (A real 65816 looks a cycle earlier, near the end of the instruction.)
-        if self.bus.timing.nmi_request {
+        // Hand the interrupt wires over to the CPU, as they were just before the last cycle
+        // of the instruction (that's when the real CPU looks at them). Something that
+        // happens during the last cycle is seen after the NEXT instruction.
+        if self.bus.poll_nmi {
+            self.bus.poll_nmi = false;
             self.bus.timing.nmi_request = false;
             self.cpu.nmi_pending = true;
         }
         // Let the cartridge's extra chip (if any) catch up; it can pull the IRQ wire too.
         self.bus.cart.run_chip(self.bus.master_clock);
-        self.cpu.irq_line = self.bus.irq_flag || self.bus.cart.chip_irq();
+        self.cpu.irq_line = self.bus.poll_irq || self.bus.cart.chip_irq();
         // Let the sound computer catch up.
         self.bus.apu.run_until(self.bus.master_clock);
     }
@@ -140,5 +142,58 @@ impl Save for Snes {
     fn state(&mut self, s: &mut State) {
         s.sub("cpu", &mut self.cpu);
         s.sub("bus", &mut self.bus);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A cartridge full of NOPs at $8000, with the IRQ vector (emulation mode) at $9000.
+    fn nop_snes() -> Snes {
+        let mut rom = vec![0xeau8; 0x8000];
+        rom[0x7ffc..0x7ffe].copy_from_slice(&[0x00, 0x80]); // reset -> $8000
+        rom[0x7ffe..0x8000].copy_from_slice(&[0x00, 0x90]); // IRQ/BRK -> $9000
+        rom[0x7fd5] = 0x20;
+        Snes::new(Cart::from_bytes(rom).unwrap())
+    }
+
+    /// Where the IRQ came back to (the return address it pushed).
+    fn irq_return(s: &Snes) -> u16 {
+        u16::from_le_bytes([s.bus.wram[0x1fe], s.bus.wram[0x1ff]])
+    }
+
+    #[test]
+    fn one_more_instruction_runs_after_cli() {
+        let mut s = nop_snes();
+        s.bus.wram[..0x200].fill(0);
+        s.bus.rom_patch(0x8000, 0x58); // CLI
+        s.bus.irq_flag = true;
+        s.step(); // CLI
+        s.step(); // the NOP after it still runs
+        assert_eq!(s.cpu.pc, 0x8002);
+        s.step(); // now the IRQ
+        assert_eq!(s.cpu.pc, 0x9000);
+        assert_eq!(irq_return(&s), 0x8002);
+    }
+
+    /// The CPU looks at the IRQ wire just before an instruction's last cycle. A NOP is an
+    /// 8-cycle opcode read then a 6-cycle idle cycle; starting at h=1000 the idle cycle
+    /// starts at 1008. An H-IRQ at 1006 is in time; one at 1010 waits for the next NOP.
+    #[test]
+    fn irqs_are_seen_just_before_the_last_cycle() {
+        for (htime, taken_after) in [(248u16, 0x8001u16), (249, 0x8002)] {
+            let mut s = nop_snes();
+            s.cpu.p &= !crate::cpu::FLAG_I;
+            s.cpu.irq_blocked = false;
+            s.bus.nmitimen = 0x10;
+            s.bus.htime = htime; // the IRQ is 14 + HTIME*4 cycles into the line
+            s.bus.timing.v = 50;
+            s.bus.timing.h = 1000;
+            s.bus.irq_flag = false;
+            s.cpu.pc = 0x8000;
+            while s.cpu.pc != 0x9000 { s.step(); }
+            assert_eq!(irq_return(&s), taken_after, "HTIME {htime}");
+        }
     }
 }

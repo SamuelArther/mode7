@@ -66,6 +66,12 @@ pub struct Bus {
     /// $4212 bit 7: in vertical blank.
     pub in_vblank: bool,
 
+    /// The interrupt wires as they were at the start of the CPU's latest cycle. When an
+    /// instruction ends, that's "just before its last cycle", which is when the real CPU
+    /// checks for interrupts (anomie's timing doc). `Snes::step` hands these to the CPU.
+    pub poll_nmi: bool,
+    pub poll_irq: bool,
+
     /// The sound computer (SPC700 + DSP). The CPU talks to it through $2140-$2143.
     pub apu: Apu,
     /// For tests: remember every B-bus write as (register, value).
@@ -96,6 +102,8 @@ impl Bus {
             nmi_flag: false,
             irq_flag: false,
             in_vblank: false,
+            poll_nmi: false,
+            poll_irq: false,
             apu: { let mut apu = Apu::new(); apu.set_pal(pal); apu },
             log_b_bus: false,
             b_bus_log: Vec::new(),
@@ -126,6 +134,8 @@ impl Bus {
 
     /// One CPU cycle of `cycles` master clocks goes by.
     fn cpu_tick(&mut self, cycles: u64) {
+        self.poll_nmi = self.timing.nmi_request;
+        self.poll_irq = self.irq_flag;
         self.add_clock(cycles);
         self.alu.step();
     }
@@ -133,6 +143,12 @@ impl Bus {
     /// Time that passes during DMA (the CPU is paused).
     pub(crate) fn dma_tick(&mut self, cycles: u64) {
         self.add_clock(cycles);
+    }
+
+    /// Tests: change a byte of the cartridge ROM (LoROM address in bank $00).
+    #[cfg(test)]
+    pub(crate) fn rom_patch(&mut self, addr: u16, value: u8) {
+        self.cart.rom[(addr & 0x7fff) as usize] = value;
     }
 
     pub(crate) fn is_wram(&self, addr: u32) -> bool {
@@ -481,7 +497,7 @@ mod tests {
 impl crate::state::Save for Bus {
     fn state(&mut self, s: &mut crate::state::State) {
         crate::save_fields!(s, self, wram, wram_port_addr, mdr, master_clock, nmitimen, wrio, htime, vtime,
-            fast_rom, hdma_enable, nmi_flag, irq_flag, in_vblank);
+            fast_rom, hdma_enable, nmi_flag, irq_flag, in_vblank, poll_nmi, poll_irq);
         s.sub("cart", &mut self.cart);
         s.sub("alu", &mut self.alu);
         s.subs("dma", &mut self.dma);
