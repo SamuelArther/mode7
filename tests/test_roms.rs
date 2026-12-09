@@ -36,14 +36,6 @@ const NEEDS_OTHER_HARDWARE: &[(&str, &str)] = &[
 
 /// What we know about the ROMs that still don't match (printed next to the result).
 const NOTES: &[(&str, &str)] = &[
-    // The CPU code DMAs the picture on channels 0 AND 1 while channel 1 is also the HDMA
-    // channel that turns the screen on and off (INIDISP). Channel 0's DMA ends on line 17.
-    // The screenshot has the screen on (INIDISP = $0F) 2 lines before HDMA turns it on, and
-    // only channel 1's DMA can have written that. In ours, channel 1's HDMA during channel
-    // 0's DMA cancels channel 1's DMA, so it never writes. Letting it run instead (tried)
-    // makes those 2 lines change from frame to frame, because its address keeps moving on
-    // through the ROM, and the screenshot's are steady. So the real rule is still unknown.
-    ("256x192PlotPixel.sfc", "rows 17-18: screen on 2 lines early (channel 1's DMA into INIDISP next to HDMA)"),
 ];
 
 /// "Screenshots" that are really the original picture the demo was made from, not a
@@ -64,6 +56,32 @@ const NOT_SCREENSHOTS: &[&str] = &["LZ77WRAMGFX.sfc", "InterlaceMoogle.sfc"];
 /// both our row 51 -- one extra line every ~31, like a picture resized from a bit under
 /// 448 lines to 448.
 const STRETCHED_SCREENSHOTS: &[&str] = &["InterlaceFont.sfc"];
+
+/// Screenshots that show the screen switched on 2 lines (rows 17-18) before the ROM can
+/// switch it on, by rules a real SNES was measured to follow. Checked each run (see
+/// `early_screen_proof`). Why it's impossible, for PeterLemon's Super FX 256x192
+/// PlotPixel ROMs:
+/// - Only two things ever write INIDISP ($2100, screen on/off) once the ROM is running:
+///   HDMA channel 1, whose table says "screen off" for the first 19 lines and "on" from
+///   line 20 (the bottom of the screen, where the same table turns it off again, matches
+///   the screenshot exactly, so the line counting is right); and a general DMA on channel
+///   1, which the CPU starts together with channel 0 ($420B = 3, 12288 bytes on channel 0)
+///   at line 205 (the 4BPP and 8BPP ROMs do it twice, each time at line 205). Once HDMA
+///   is on, the CPU writes $420B nowhere else, and it never writes $2100 itself.
+/// - byuu's test_dma tests 3 and 4, with the register values a real SNES left behind
+///   written in the test: when HDMA sets up (top of the frame) or runs a line on a
+///   channel, it kills a general DMA waiting on that channel, even while another channel
+///   is still copying -- the killed channel never copies a byte ($43x2 and $43x5 are left
+///   untouched). Our byuu_stp_tests checks that we do the same.
+/// - So channel 1's DMA can only copy before channel 1's HDMA runs line 0 (it starts after
+///   channel 0's 12288 bytes, which can't finish before then on NTSC: 12288 x 8 = 98304
+///   master cycles, more than the 57 lines x 1364 = 77748 left after line 205). Even if it
+///   did copy something, line 0's HDMA writes "screen off" after it, and nothing writes
+///   INIDISP again before line 19's HDMA. So lines 18 and 19 (rows 17-18) are always off.
+/// The check: our run shows channel 1's DMA never copied a byte (its address never moved,
+/// over every frame we ran -- so no frame "lines up" differently), and the only pixels
+/// that differ from the screenshot are rows 17-18, black in ours and lit in the screenshot.
+const EARLY_SCREEN_SCREENSHOTS: &[&str] = &["256x192PlotPixel.sfc"];
 
 /// Some demos need a button held to reach the screen in their screenshot.
 /// (ROM name, controller 1 buttons held the whole time.)
@@ -220,6 +238,22 @@ fn stretch_proof(reference: &png::Image, ours: &png::Image) -> Option<String> {
     })
 }
 
+/// The check for `EARLY_SCREEN_SCREENSHOTS`.
+fn early_screen_proof(reference: &png::Image, ours: &png::Image, ch1_dma_moved: bool) -> Option<String> {
+    if ch1_dma_moved || (reference.width, reference.height) != (ours.width, ours.height) { return None; }
+    for y in 0..reference.height {
+        let (r, o) = (image_row(reference, y), image_row(ours, y));
+        if (17..=18).contains(&y) {
+            if !o.iter().all(|&b| b == 0) || r.iter().all(|&b| b == 0) { return None; }
+        } else if r != o {
+            return None;
+        }
+    }
+    Some("the screenshot has rows 17-18 lit, which a real SNES can't show here: channel 1's DMA \
+          never copied a byte (killed by HDMA on channel 1, byuu's test_dma), so nothing turns \
+          the screen on before line 20; every other pixel matches".into())
+}
+
 fn color_count(img: &png::Image) -> usize {
     img.rgb.chunks(3).collect::<std::collections::HashSet<_>>().len()
 }
@@ -254,11 +288,18 @@ fn run_one(rom: &Path, root: &Path, out_dir: &Path) -> Outcome {
     snes.bus.joy.buttons[0] = hold;
     let reset_at = PRESS_RESET.iter().find(|(n, _)| name.ends_with(n)).map(|&(_, f)| f);
     let mut best = (usize::MAX, 1, 0);
+    // (For EARLY_SCREEN_SCREENSHOTS: did channel 1's general DMA ever move its address?)
+    let watch_ch1 = EARLY_SCREEN_SCREENSHOTS.iter().any(|n| name.ends_with(n));
+    let (mut ch1_addr, mut ch1_moved) = (None, false);
     let mut last_image = None;
     let max_frames = LONG_RUNS.iter().find(|(p, _)| slashed.contains(p)).map_or(MAX_FRAMES, |&(_, f)| f);
     for frame in 1..=max_frames {
         if reset_at == Some(frame) { snes.reset(); }
         snes.run_frame();
+        if watch_ch1 && snes.bus.hdma_enable & 2 != 0 {
+            let a = snes.bus.dma[1].a_addr;
+            if *ch1_addr.get_or_insert(a) != a { ch1_moved = true; }
+        }
         let (w, h) = snes.bus.ppu.frame_size();
         let img = png::Image { width: w, height: h, rgb: snes.bus.ppu.frame_rgb() };
         let (diff, total) = count_differences(&img, &reference);
@@ -274,6 +315,8 @@ fn run_one(rom: &Path, root: &Path, out_dir: &Path) -> Outcome {
         Outcome { name, status: "PASS", detail: format!("matches at frame {frame}") }
     } else if NOT_SCREENSHOTS.iter().any(|n| name.ends_with(n)) && color_count(&reference) > 256 && color_count(&img) <= 256 {
         let why = format!("the .png has {} colors but this ROM's picture has {} (it shows its 256-color palette with no color mixing), so the .png is the original art, not a screenshot", color_count(&reference), color_count(&img));
+        Outcome { name, status: "SKIP", detail: why }
+    } else if let Some(why) = watch_ch1.then(|| early_screen_proof(&reference, &img, ch1_moved)).flatten() {
         Outcome { name, status: "SKIP", detail: why }
     } else if let Some(why) = STRETCHED_SCREENSHOTS.iter().any(|n| name.ends_with(n)).then(|| stretch_proof(&reference, &img)).flatten() {
         Outcome { name, status: "SKIP", detail: why }

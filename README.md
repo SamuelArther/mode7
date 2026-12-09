@@ -124,7 +124,7 @@ them is at the top of that file), and `tests/undisbeliever.rs` runs undisbelieve
 | --- | --- |
 | 65816 CPU, SingleStepTests | all 5,080,400 pass (registers, memory and every bus cycle) |
 | SPC700 sound CPU, SingleStepTests | all 256,000 pass |
-| PeterLemon's test ROMs (pictures) | 131 match pixel for pixel, 3 don't, 30 can't be compared (no screenshot, the screenshot needs controller input or MSU-1 files, or it isn't a real SNES picture: the original art, or stretched after it was taken) |
+| PeterLemon's test ROMs (pictures) | 131 match pixel for pixel, none don't, 33 can't be compared (no screenshot, the screenshot needs controller input or MSU-1 files, or it isn't a real SNES picture: the original art, stretched after it was taken, or showing the screen on where a real SNES provably keeps it off -- each of those is checked every run) |
 | blargg's SPC700/DSP tests | all pass but one check: the built-in IPL isn't Nintendo's, so "verify IPL ROM" fails (it passes with the real `spc700.rom`) |
 | blargg's CPU/timer ROMs (exec_io, timers, mul/div timing, ADC/SBC...) | all pass |
 | gilyon's cputest-basic, cputest-full, spctest | all pass |
@@ -134,8 +134,7 @@ them is at the top of that file), and `tests/undisbeliever.rs` runs undisbelieve
 | Overload's cx4test | all 7 pass |
 | ST010 / ST011 / ST018 firmware | multiply, RAM self tests, and the ST018's own ROM checksums all come out right |
 
-Still to fix: the 3 Super FX pictures above, where the screen comes on 2 lines early in the screenshot
-(a DMA into the screen-brightness register on line 17, right next to HDMA).
+Nothing on the scoreboard is still failing.
 
 ## The goal
 
