@@ -1,0 +1,9 @@
+/target
+/target*/
+# downloaded test suites (big, and not ours to commit)
+/tests/data/
+# never commit game ROMs
+*.sfc
+*.smc
+*.SFC
+*.SMC
