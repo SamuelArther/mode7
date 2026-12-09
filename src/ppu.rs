@@ -860,13 +860,10 @@ impl Ppu {
         let line = if b.mosaic { self.mosaic_y } else { y } as usize;
         // Hires + interlace shows 448 different lines: this field's lines are every other one.
         let ybase = if hires_bg && self.interlace() { line * 2 + self.field as usize } else { line };
-        // Mosaic blocks are counted in full pixels, even in hires (so in hires, even the
-        // smallest mosaic size makes blocks 2 half-pixels wide).
-        let block = match (b.mosaic, hires_bg) {
-            (false, _) => 1,
-            (true, false) => self.mosaic_size as usize,
-            (true, true) => self.mosaic_size as usize * 2,
-        };
+        // Mosaic block width. In hires it's counted in half-pixels: fullsnes says
+        // "reportedly full pixels", but PeterLemon's MosaicMode5 screenshot shows
+        // 16-half-pixel-wide blocks at size 16, so we follow the screenshot.
+        let block = if b.mosaic { self.mosaic_size as usize } else { 1 };
         let words_per_tile = bpp as usize * 4;
         let palette_base = if mode == 0 { i * 32 } else { 0 };
         let direct = bpp == 8 && self.cgwsel & 1 != 0;
