@@ -833,7 +833,7 @@ impl Ppu {
         let p = pal as u16;
         let r = (i & 7) << 2 | (p & 1) << 1;
         let g = ((i >> 3) & 7) << 2 | (p & 2);
-        let b = ((i >> 6) & 3) << 3 | (p & 4) << 0;
+        let b = ((i >> 6) & 3) << 3 | (p & 4);
         r | g << 5 | b << 10
     }
 
@@ -1215,6 +1215,130 @@ mod tests {
         assert_eq!(c, 31, "(31 + 31) / 2 = 31 red");
         p.cgadsub = 0x80 | 0x20; // subtract
         assert_eq!(p.color_math(BACKDROP, 10, false, (BACKDROP, 0, false), false, 20), 0, "clamps at 0");
+    }
+
+    /// Put sprite n at (x, y), tile 0, size small/large, priority 3, palette 0.
+    fn set_sprite(p: &mut Ppu, n: usize, x: i32, y: u8, large: bool) {
+        p.oam[n * 4] = x as u8;
+        p.oam[n * 4 + 1] = y;
+        p.oam[n * 4 + 2] = 0;
+        p.oam[n * 4 + 3] = 0x30;
+        let shift = (n % 4) * 2;
+        let hi = &mut p.oam[0x200 + n / 4];
+        *hi &= !(3 << shift);
+        *hi |= ((x < 0 || x >= 256) as u8) << shift | (large as u8) << (shift + 1);
+    }
+
+    /// A PPU with every sprite parked off the bottom of the screen, and tile 0 solid color 1.
+    fn sprite_ppu() -> Ppu {
+        let mut p = ppu();
+        for n in 0..128 { set_sprite(&mut p, n, 0, 240, false); }
+        for row in 0..8 { p.vram[row] = 0x00ff; } // plane 0 all set -> color 1
+        p.cgram[129] = 0x7fff;
+        p
+    }
+
+    #[test]
+    fn sprites_33_on_a_line_sets_range_over() {
+        let mut p = sprite_ppu();
+        for n in 0..33 { set_sprite(&mut p, n, (n * 7) as i32, 10, false); }
+        let mut objs = [LayerPx::default(); 256];
+        p.render_obj(11, &mut objs); // line 11 shows sprite row 0 of Y=10
+        assert!(p.range_over);
+        assert!(!p.time_over, "33 sprites found, but only 32 x 1 tile fetched");
+        // Sprite 32 (the 33rd) was dropped: its last pixel (x = 32*7+7 = 231) is empty.
+        assert!(!objs[231].opaque);
+        assert!(objs[0].opaque);
+    }
+
+    #[test]
+    fn more_than_34_slices_sets_time_over_and_drops_the_first_sprites() {
+        let mut p = sprite_ppu();
+        p.write(0x01, 0x00); // 8x8 and 16x16
+        // 18 large (16 wide = 2 slices) sprites = 36 slices.
+        for n in 0..18 { set_sprite(&mut p, n, (n * 14) as i32, 50, true); }
+        let mut objs = [LayerPx::default(); 256];
+        p.render_obj(51, &mut objs);
+        assert!(p.time_over);
+        assert!(!p.range_over);
+        // Slices are fetched from the last sprite backwards, so sprite 0 lost both slices.
+        assert!(!objs[0].opaque && !objs[13].opaque, "sprite 0 is dropped");
+        assert!(objs[14 * 17].opaque, "the last sprite is drawn");
+    }
+
+    #[test]
+    fn sprite_at_x_minus_256_counts_for_the_limit() {
+        let mut p = sprite_ppu();
+        set_sprite(&mut p, 0, -256, 10, false);
+        for n in 1..33 { set_sprite(&mut p, n, 100, 10, false); }
+        let mut objs = [LayerPx::default(); 256];
+        p.render_obj(11, &mut objs);
+        assert!(p.range_over);
+    }
+
+    #[test]
+    fn lower_sprite_number_wins_and_priority_rotation() {
+        let mut p = sprite_ppu();
+        p.cgram[128 + 16 + 1] = 0x001f; // palette 1, color 1: red
+        set_sprite(&mut p, 0, 20, 10, false);
+        set_sprite(&mut p, 1, 20, 10, false);
+        p.oam[1 * 4 + 3] = 0x32; // sprite 1 uses palette 1
+        let mut objs = [LayerPx::default(); 256];
+        p.render_obj(11, &mut objs);
+        assert_eq!(objs[20].color, 0x7fff, "sprite 0 is in front");
+        // Priority rotation: start from sprite 1 ($2102 = 2 words, $2103 bit 7 = on).
+        p.write(0x02, 0x02);
+        p.write(0x03, 0x80);
+        let mut objs = [LayerPx::default(); 256];
+        p.render_obj(11, &mut objs);
+        assert_eq!(objs[20].color, 0x001f, "now sprite 1 is first, so it's in front");
+    }
+
+    #[test]
+    fn windows_and_logic() {
+        let mut p = ppu();
+        p.write(0x26, 10); // window 1: 10-20
+        p.write(0x27, 20);
+        p.write(0x28, 15); // window 2: 15-30
+        p.write(0x29, 30);
+        p.write(0x23, 0x02); // BG1: window 1 inside
+        assert_eq!(p.windows_at(9) & 1, 0);
+        assert_eq!(p.windows_at(10) & 1, 1);
+        assert_eq!(p.windows_at(20) & 1, 1);
+        assert_eq!(p.windows_at(21) & 1, 0);
+        p.write(0x23, 0x03); // window 1 outside
+        assert_eq!(p.windows_at(9) & 1, 1);
+        p.write(0x23, 0x0a); // both windows inside, AND
+        p.write(0x2a, 0x01);
+        assert_eq!(p.windows_at(12) & 1, 0);
+        assert_eq!(p.windows_at(16) & 1, 1);
+        p.write(0x2a, 0x02); // XOR
+        assert_eq!(p.windows_at(16) & 1, 0);
+        assert_eq!(p.windows_at(25) & 1, 1);
+        p.write(0x26, 50); // left > right: empty window
+        p.write(0x23, 0x02);
+        assert_eq!(p.windows_at(50) & 1, 0);
+    }
+
+    #[test]
+    fn offset_per_tile_changes_columns_but_not_the_first() {
+        let mut p = ppu();
+        p.write(0x05, 2); // mode 2
+        p.write(0x09, 0x10); // BG3 map at word $1000
+        // BG3 row 0 = horizontal values, row 1 = vertical values. Column 0 (applies to screen
+        // column 1) moves BG1 to scroll x=64; column 1 sets BG1's vertical scroll to 100.
+        p.vram[0x1000] = 0x2000 | 64;
+        p.vram[0x1000 + 32 + 1] = 0x2000 | 100;
+        let (mut h, mut v) = (3, 7);
+        p.offset_per_tile(0, 1, &mut h, &mut v);
+        assert_eq!((h, v), (64 | 3, 7));
+        let (mut h, mut v) = (3, 7);
+        p.offset_per_tile(0, 2, &mut h, &mut v);
+        assert_eq!((h, v), (3, 100));
+        // BG2 isn't affected by entries that only have the BG1 bit.
+        let (mut h, mut v) = (3, 7);
+        p.offset_per_tile(1, 1, &mut h, &mut v);
+        assert_eq!((h, v), (3, 7));
     }
 
     #[test]
