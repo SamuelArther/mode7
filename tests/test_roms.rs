@@ -36,14 +36,14 @@ const NEEDS_OTHER_HARDWARE: &[(&str, &str)] = &[
 
 /// What we know about the ROMs that still don't match (printed next to the result).
 const NOTES: &[(&str, &str)] = &[
-    // The first line of text matches the screenshot exactly 9 half-lines lower, but the
-    // screenshot's text lines are also 1 half-line further apart than ours.
-    ("InterlaceFont.sfc", "screenshot text is 9 half-lines lower and its lines are spaced 1 half-line wider"),
     // The CPU code DMAs the picture on channels 0 AND 1 while channel 1 is also the HDMA
-    // channel. The screenshot shows the screen switched on 2 lines early: on the real SNES
-    // channel 0's DMA ended just before line 17's HDMA, so channel 1's DMA wrote a few bytes
-    // to INIDISP first. Ours ends about 100 master cycles later (HDMA-during-DMA timing).
-    ("256x192PlotPixel.sfc", "rows 17-18: DMA-with-HDMA timing on line 17 is about 100 cycles late"),
+    // channel that turns the screen on and off (INIDISP). Channel 0's DMA ends on line 17.
+    // The screenshot has the screen on (INIDISP = $0F) 2 lines before HDMA turns it on, and
+    // only channel 1's DMA can have written that. In ours, channel 1's HDMA during channel
+    // 0's DMA cancels channel 1's DMA, so it never writes. Letting it run instead (tried)
+    // makes those 2 lines change from frame to frame, because its address keeps moving on
+    // through the ROM, and the screenshot's are steady. So the real rule is still unknown.
+    ("256x192PlotPixel.sfc", "rows 17-18: screen on 2 lines early (channel 1's DMA into INIDISP next to HDMA)"),
 ];
 
 /// "Screenshots" that are really the original picture the demo was made from, not a
@@ -51,6 +51,19 @@ const NOTES: &[(&str, &str)] = &[
 /// 256 colors while our picture has no more than 256. These ROMs show a 256-color palette
 /// with no color mixing, so a real capture can't have more; the ROM is then skipped.
 const NOT_SCREENSHOTS: &[&str] = &["LZ77WRAMGFX.sfc", "InterlaceMoogle.sfc"];
+
+/// Screenshots that were stretched taller after they were taken, so no SNES (or emulator)
+/// can match them pixel for pixel. Also checked, not just believed (see `stretch_proof`):
+/// every lit line of the screenshot must be one of our lines, in the same order, and
+/// somewhere the screenshot must show one of our lines twice in a row where the SNES
+/// shows it once. That can't be a real picture: the BG line the PPU draws goes up by
+/// exactly 1 every half-line (interlace) with nothing in between, so a line can only
+/// appear twice if the font itself has two equal lines there, and then ours would too.
+/// InterlaceFont's screenshot: its text is 9 half-lines lower than ours, and its rows
+/// 30 and 31 are both our row 21 (then its row 32 is our row 22), and rows 61 and 62 are
+/// both our row 51 -- one extra line every ~31, like a picture resized from a bit under
+/// 448 lines to 448.
+const STRETCHED_SCREENSHOTS: &[&str] = &["InterlaceFont.sfc"];
 
 /// Some demos need a button held to reach the screen in their screenshot.
 /// (ROM name, controller 1 buttons held the whole time.)
@@ -177,6 +190,36 @@ fn count_differences(ours: &png::Image, reference: &png::Image) -> (usize, usize
 }
 
 /// How many different colors a picture has.
+/// The proof for `STRETCHED_SCREENSHOTS`, if there is one: a sentence saying where.
+fn image_row(img: &png::Image, y: usize) -> &[u8] {
+    &img.rgb[y * img.width * 3..(y + 1) * img.width * 3]
+}
+
+fn stretch_proof(reference: &png::Image, ours: &png::Image) -> Option<String> {
+    if reference.width != ours.width { return None; }
+    let row = image_row;
+    let blank = |r: &[u8]| r.iter().all(|&b| b == 0);
+    let find = |r: &[u8], from: usize| (from..ours.height).find(|&i| row(ours, i) == r);
+    // Every lit line of the screenshot is one of ours, and they go down in order.
+    let mut at = Vec::new();
+    let mut last = 0;
+    for y in 0..reference.height {
+        let r = row(reference, y);
+        if blank(r) { at.push(None); continue; }
+        last = find(r, last)?;
+        at.push(Some(last));
+    }
+    // One of our lines shown twice, followed by our next line.
+    (0..reference.height.saturating_sub(2)).find_map(|y| {
+        let (r0, r1, r2) = (row(reference, y), row(reference, y + 1), row(reference, y + 2));
+        if blank(r0) || r0 != r1 { return None; }
+        let i = at[y]?;
+        (i + 1 < ours.height && row(ours, i + 1) != r0 && row(ours, i + 1) == r2).then(|| format!(
+            "the screenshot was stretched: its rows {y} and {} are both our row {i}, then its row {} is our row {}",
+            y + 1, y + 2, i + 1))
+    })
+}
+
 fn color_count(img: &png::Image) -> usize {
     img.rgb.chunks(3).collect::<std::collections::HashSet<_>>().len()
 }
@@ -231,6 +274,8 @@ fn run_one(rom: &Path, root: &Path, out_dir: &Path) -> Outcome {
         Outcome { name, status: "PASS", detail: format!("matches at frame {frame}") }
     } else if NOT_SCREENSHOTS.iter().any(|n| name.ends_with(n)) && color_count(&reference) > 256 && color_count(&img) <= 256 {
         let why = format!("the .png has {} colors but this ROM's picture has {} (it shows its 256-color palette with no color mixing), so the .png is the original art, not a screenshot", color_count(&reference), color_count(&img));
+        Outcome { name, status: "SKIP", detail: why }
+    } else if let Some(why) = STRETCHED_SCREENSHOTS.iter().any(|n| name.ends_with(n)).then(|| stretch_proof(&reference, &img)).flatten() {
         Outcome { name, status: "SKIP", detail: why }
     } else {
         let note = NOTES.iter().find(|(n, _)| name.ends_with(n)).map_or(String::new(), |(_, why)| format!(" [{why}]"));
