@@ -224,7 +224,7 @@ fn clamp16(v: i32) -> i32 {
 /// Does a step happen at this rate when the shared counter is at `counter`?
 pub fn rate_fires(counter: u16, rate: u8) -> bool {
     let rate = rate as usize;
-    rate != 0 && (counter + RATE_OFFSET[rate]) % RATE_PERIOD[rate] == 0
+    rate != 0 && (counter + RATE_OFFSET[rate]).is_multiple_of(RATE_PERIOD[rate])
 }
 
 fn read16(ram: &[u8; 0x10000], addr: u16) -> u16 {
