@@ -71,6 +71,11 @@ pub struct Bus {
     /// checks for interrupts (anomie's timing doc). `Snes::step` hands these to the CPU.
     pub poll_nmi: bool,
     pub poll_irq: bool,
+    /// Right after a DMA, the CPU's interrupt check is a little behind: for the next 2 CPU
+    /// cycles it still sees the interrupt wires as they were before the DMA. So an IRQ that
+    /// came during the DMA lets one more short instruction (like INC A) run first. (Found on
+    /// real hardware by Sour's dma_irq_test.)
+    pub poll_hold: u8,
 
     /// The sound computer (SPC700 + DSP). The CPU talks to it through $2140-$2143.
     pub apu: Apu,
@@ -104,6 +109,7 @@ impl Bus {
             in_vblank: false,
             poll_nmi: false,
             poll_irq: false,
+            poll_hold: 0,
             apu: { let mut apu = Apu::new(); apu.set_pal(pal); apu },
             log_b_bus: false,
             b_bus_log: Vec::new(),
@@ -134,8 +140,12 @@ impl Bus {
 
     /// One CPU cycle of `cycles` master clocks goes by.
     fn cpu_tick(&mut self, cycles: u64) {
-        self.poll_nmi = self.timing.nmi_request;
-        self.poll_irq = self.irq_flag;
+        if self.poll_hold > 0 {
+            self.poll_hold -= 1;
+        } else {
+            self.poll_nmi = self.timing.nmi_request;
+            self.poll_irq = self.irq_flag;
+        }
         self.add_clock(cycles);
         self.alu.step();
     }
@@ -497,7 +507,7 @@ mod tests {
 impl crate::state::Save for Bus {
     fn state(&mut self, s: &mut crate::state::State) {
         crate::save_fields!(s, self, wram, wram_port_addr, mdr, master_clock, nmitimen, wrio, htime, vtime,
-            fast_rom, hdma_enable, nmi_flag, irq_flag, in_vblank, poll_nmi, poll_irq);
+            fast_rom, hdma_enable, nmi_flag, irq_flag, in_vblank, poll_nmi, poll_irq, poll_hold);
         s.sub("cart", &mut self.cart);
         s.sub("alu", &mut self.alu);
         s.subs("dma", &mut self.dma);

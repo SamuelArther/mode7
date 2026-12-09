@@ -188,6 +188,7 @@ impl Bus {
         let cpu_cycle = 6;
         let paused_for = self.master_clock - paused_at;
         self.dma_tick((cpu_cycle - paused_for % cpu_cycle) % cpu_cycle);
+        self.poll_hold = 2;
     }
 
     /// HDMA start of frame: every enabled channel goes back to the top of its table.
