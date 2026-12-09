@@ -25,7 +25,7 @@ enum Json {
     Str(String),
     Arr(Vec<Json>),
     Obj(Vec<(String, Json)>),
-    Bool(bool),
+
 }
 
 impl Json {
@@ -96,8 +96,8 @@ impl Parser<'_> {
                 Json::Str(s)
             }
             b'n' => { self.pos += 4; Json::Null }
-            b't' => { self.pos += 4; Json::Bool(true) }
-            b'f' => { self.pos += 5; Json::Bool(false) }
+            b't' => { self.pos += 4; Json::Null } // true/false never matter here
+            b'f' => { self.pos += 5; Json::Null }
             _ => {
                 let start = self.pos;
                 while self.pos < self.text.len() && matches!(self.text[self.pos], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {

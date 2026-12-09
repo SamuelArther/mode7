@@ -1075,3 +1075,103 @@ impl Cpu {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 16 MB of plain RAM that counts cycles.
+    struct Ram { mem: Vec<u8>, cycles: usize }
+    impl Bus for Ram {
+        fn read(&mut self, addr: u32) -> u8 { self.cycles += 1; self.mem[addr as usize] }
+        fn write(&mut self, addr: u32, value: u8) { self.cycles += 1; self.mem[addr as usize] = value; }
+        fn idle(&mut self) { self.cycles += 1; }
+    }
+
+    fn ram_with_vectors() -> Ram {
+        let mut mem = vec![0xea; 0x100_0000]; // NOPs everywhere
+        for (at, v) in [(0xfffc, 0x8000u16), (0xffea, 0x9000), (0xffee, 0x9100), (0xfffa, 0xa000), (0xfffe, 0xa100)] {
+            mem[at] = v as u8;
+            mem[at + 1] = (v >> 8) as u8;
+        }
+        Ram { mem, cycles: 0 }
+    }
+
+    #[test]
+    fn reset_starts_in_emulation_mode() {
+        let mut ram = ram_with_vectors();
+        let mut cpu = Cpu::new();
+        cpu.e = false;
+        cpu.p = 0;
+        cpu.reset(&mut ram);
+        assert!(cpu.e);
+        assert_eq!(cpu.pc, 0x8000);
+        assert_eq!(cpu.p & (FLAG_M | FLAG_X | FLAG_I | FLAG_D), FLAG_M | FLAG_X | FLAG_I);
+        assert_eq!(cpu.s >> 8, 0x01);
+    }
+
+    #[test]
+    fn native_nmi_pushes_bank_pc_and_flags() {
+        let mut ram = ram_with_vectors();
+        let mut cpu = Cpu::new();
+        cpu.e = false;
+        cpu.set_p(FLAG_C);
+        cpu.pbr = 0x12;
+        cpu.pc = 0x3456;
+        cpu.s = 0x1fff;
+        cpu.nmi_pending = true;
+        cpu.step(&mut ram);
+        assert_eq!((cpu.pbr, cpu.pc), (0x00, 0x9000));
+        assert_eq!(&ram.mem[0x1ffc..=0x1fff], &[FLAG_C, 0x56, 0x34, 0x12]);
+        assert_eq!(cpu.s, 0x1ffb);
+        assert!(cpu.flag(FLAG_I));
+        assert!(!cpu.nmi_pending);
+        assert_eq!(ram.cycles, 8, "2 thrown-away cycles, 4 pushes, 2 vector reads");
+    }
+
+    #[test]
+    fn emulation_irq_pushes_b_flag_clear() {
+        let mut ram = ram_with_vectors();
+        let mut cpu = Cpu::new();
+        cpu.set_p(FLAG_M | FLAG_X); // I = 0 so IRQs are allowed
+        cpu.pc = 0x8000;
+        cpu.irq_line = true;
+        cpu.step(&mut ram);
+        assert_eq!(cpu.pc, 0xa100);
+        assert_eq!(ram.mem[0x01fd] & FLAG_X, 0, "B flag clear for a hardware IRQ");
+        assert_eq!(ram.cycles, 7);
+        // The I flag is now set, so the IRQ (still held) doesn't fire again.
+        cpu.step(&mut ram);
+        assert_eq!(cpu.pc, 0xa101);
+    }
+
+    #[test]
+    fn wai_sleeps_until_an_interrupt() {
+        let mut ram = ram_with_vectors();
+        ram.mem[0x8000] = 0xcb; // WAI
+        let mut cpu = Cpu::new();
+        cpu.pc = 0x8000;
+        cpu.step(&mut ram);
+        assert!(cpu.waiting);
+        for _ in 0..10 { cpu.step(&mut ram); }
+        assert_eq!(cpu.pc, 0x8001, "still asleep");
+        // An IRQ while I=1 wakes it up without being taken.
+        cpu.irq_line = true;
+        cpu.step(&mut ram);
+        assert!(!cpu.waiting);
+        assert_eq!(cpu.pc, 0x8002, "carried on with the next instruction");
+    }
+
+    #[test]
+    fn stp_stops_for_good() {
+        let mut ram = ram_with_vectors();
+        ram.mem[0x8000] = 0xdb; // STP
+        let mut cpu = Cpu::new();
+        cpu.pc = 0x8000;
+        cpu.step(&mut ram);
+        cpu.nmi_pending = true;
+        for _ in 0..5 { cpu.step(&mut ram); }
+        assert!(cpu.stopped);
+        assert_eq!(cpu.pc, 0x8001);
+    }
+}
