@@ -154,6 +154,7 @@ impl Bus {
     /// lowest number first, while the CPU waits.
     pub fn run_general_dma(&mut self, enable: u8) {
         if enable == 0 { return; }
+        let paused_at = self.master_clock;
         // DMA starts lined up with an 8-cycle boundary, then has 8 cycles of setup.
         let to_boundary = (8 - self.master_clock % 8) % 8;
         self.dma_tick(to_boundary + 8);
@@ -181,17 +182,24 @@ impl Bus {
                 if c.count == 0 { break; }
             }
         }
-        // TODO(timing): the CPU then waits to line back up with its own clock.
+        // The CPU then waits to line back up with its own clock: it starts again a whole
+        // number of its cycles after it was paused (anomie). Its cycle here is the one that
+        // wrote $420B: an I/O register, 6 master cycles.
+        let cpu_cycle = 6;
+        let paused_for = self.master_clock - paused_at;
+        self.dma_tick((cpu_cycle - paused_for % cpu_cycle) % cpu_cycle);
     }
 
     /// HDMA start of frame: every enabled channel goes back to the top of its table.
-    /// The future PPU calls this at the start of each frame.
+    /// Every channel, enabled or not, gets its "finished" and "copy next line" flags
+    /// cleared. So a channel switched on partway through the frame (by writing $420C)
+    /// starts working on the next line, from wherever its table address ($43x8) and line
+    /// counter ($43xA) are (fullsnes/anomie: HDMA can be started mid-frame that way).
     pub fn hdma_init(&mut self) {
         for ch in 0..8 {
-            self.dma[ch].hdma_done = true;
+            self.dma[ch].hdma_done = false;
             self.dma[ch].hdma_do_transfer = false;
             if self.hdma_enable & (1 << ch) == 0 { continue; }
-            self.dma[ch].hdma_done = false;
             self.dma[ch].table_addr = self.dma[ch].a_addr;
             self.hdma_load_entry(ch);
         }
@@ -264,6 +272,31 @@ impl Bus {
 #[cfg(test)]
 mod tests {
     use crate::bus::Bus;
+
+    /// HDMA switched on partway through the frame starts from its table address and line
+    /// counter as they are.
+    #[test]
+    fn hdma_started_mid_frame() {
+        let mut rom = vec![0u8; 0x8000];
+        rom[0x7ffd] = 0x80;
+        let mut bus = Bus::new(Cart::from_bytes(rom).unwrap());
+        bus.log_b_bus = true;
+        bus.timing.v = 0;
+        bus.timing.h = 0;
+        bus.add_clock(100); // past the frame's HDMA start, with channel 2 still off
+        // Channel 2: direct, 1 byte to $2132, table at $7E:2000 (line counter 1, value $41).
+        bus.wram[0x2000] = 0x01;
+        bus.wram[0x2001] = 0x41;
+        bus.wram[0x2002] = 0x00;
+        for (reg, v) in [(0x0, 0x00), (0x1, 0x32), (0x4, 0x7e), (0x8, 0x00), (0x9, 0x20), (0xa, 0x00)] {
+            bus.dma[2].write(reg, v);
+        }
+        bus.hdma_enable = 0x04;
+        bus.add_clock(1364 * 3);
+        // The line counter was 0, so the first line counts it down to $FF ("repeat", 127 lines)
+        // and copies from the table address on every line after that.
+        assert!(bus.b_bus_log.contains(&(0x32, 0x01)), "{:?}", bus.b_bus_log);
+    }
     use crate::cart::Cart;
 
     fn new_bus() -> Bus {
