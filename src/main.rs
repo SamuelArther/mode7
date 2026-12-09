@@ -1,5 +1,6 @@
 //! The `mode7` command line program.
 //!
+//!     mode7 play <rom.sfc>            play a game in a window (see src/frontend/)
 //!     mode7 <rom.sfc>                 show what's in the cartridge header
 //!     mode7 <rom.sfc> -n 1000         ...then run 1000 CPU instructions
 //!     mode7 <rom.sfc> -n 1000 --trace ...printing each instruction as it runs
@@ -8,18 +9,28 @@
 //!     mode7 <rom.sfc> --frames 600 --wav out.wav   ...and save the sound it made
 //!     mode7 --spc song.spc --wav out.wav [--seconds 30]   play an .spc sound snapshot
 
+mod frontend;
+
 use mode7::cart::Cart;
 use mode7::disasm;
 use mode7::snes::Snes;
 use std::path::PathBuf;
 
 fn usage() -> ! {
-    eprintln!("usage: mode7 <rom.sfc|rom.smc> [-n INSTRUCTIONS] [--trace] [--frames N] [--dump out.png|out.ppm] [--wav out.wav]");
+    eprintln!("usage: mode7 play <rom.sfc|rom.smc>   (play it in a window)");
+    eprintln!("       mode7 <rom.sfc|rom.smc> [-n INSTRUCTIONS] [--trace] [--frames N] [--dump out.png|out.ppm] [--wav out.wav]");
     eprintln!("       mode7 --spc song.spc --wav out.wav [--seconds N]");
     std::process::exit(2);
 }
 
 fn main() {
+    // `mode7 play game.sfc` opens a window and plays the game; everything else is the
+    // command line tools below.
+    let all: Vec<String> = std::env::args().collect();
+    if all.get(1).map(|s| s.as_str()) == Some("play") {
+        frontend::play(&all[2..]);
+        return;
+    }
     let mut rom_path = None;
     let mut instructions: u64 = 0;
     let mut trace = false;
