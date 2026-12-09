@@ -190,3 +190,44 @@ fn st011_ram_self_test() {
     }
     assert_eq!(answer, Some(0x00), "the RAM self test passed");
 }
+
+/// The MSU-1 (src/msu1.rs): a little program reads the data file through $2001, reads the
+/// "S-MSU1" sign, and starts track 0 at full volume. The bytes land in WRAM and the
+/// track's samples come out mixed into the SNES's sound.
+#[test]
+fn msu1_data_and_music() {
+    let dir = std::env::temp_dir().join(format!("mode7-msu1-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let code: &[u8] = &[
+        0x78, 0x18, 0xfb, // SEI ; CLC ; XCE
+        0xa9, 0x05, 0x8d, 0x00, 0x20, // seek to 5: $2000 = 5
+        0x9c, 0x01, 0x20, 0x9c, 0x02, 0x20, 0x9c, 0x03, 0x20, // $2001-$2003 = 0 (go)
+        0xad, 0x01, 0x20, 0x8d, 0x00, 0x01, // LDA $2001 ; STA $0100
+        0xad, 0x01, 0x20, 0x8d, 0x01, 0x01, // LDA $2001 ; STA $0101
+        0xad, 0x02, 0x20, 0x8d, 0x10, 0x01, // the sign: $2002 -> $0110
+        0xad, 0x07, 0x20, 0x8d, 0x11, 0x01, // $2007 -> $0111
+        0x9c, 0x04, 0x20, 0x9c, 0x05, 0x20, // track 0
+        0xa9, 0xff, 0x8d, 0x06, 0x20, // full volume
+        0xa9, 0x03, 0x8d, 0x07, 0x20, // play + repeat
+        0x80, 0xfe, // BRA *
+    ];
+    let rom = cartridge(0x00, &[(0, code)]);
+    std::fs::write(dir.join("msu.sfc"), &rom).unwrap();
+    std::fs::write(dir.join("msu.msu"), (0..64u8).map(|i| i * 3).collect::<Vec<u8>>()).unwrap();
+    let mut pcm = b"MSU1".to_vec();
+    pcm.extend(0u32.to_le_bytes());
+    for _ in 0..1000 { pcm.extend(1000i16.to_le_bytes()); pcm.extend((-1000i16).to_le_bytes()); }
+    std::fs::write(dir.join("msu-0.pcm"), &pcm).unwrap();
+
+    let mut snes = Snes::new(Cart::load(&dir.join("msu.sfc")).unwrap());
+    for _ in 0..10 { snes.run_frame(); }
+    let wram = &snes.bus.wram;
+    assert_eq!((wram[0x100], wram[0x101]), (15, 18), "data file bytes 5 and 6");
+    assert_eq!((wram[0x110], wram[0x111]), (b'S', b'1'));
+    let sound = snes.take_samples();
+    assert!(sound.len() > 1000);
+    // The console's own sound chip is silent here, so it's all MSU-1 music.
+    let tail = &sound[sound.len() - 200..];
+    assert!(tail.chunks(2).all(|lr| lr == [1000, -1000]), "{:?}", &tail[..8]);
+    std::fs::remove_dir_all(&dir).ok();
+}

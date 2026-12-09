@@ -43,8 +43,11 @@ impl Snes {
     }
 
     /// The sound made so far: interleaved stereo 16-bit samples (left, right, ...) at 32 kHz.
+    /// MSU-1 music, if the game has some, is mixed in.
     pub fn take_samples(&mut self) -> Vec<i16> {
-        self.bus.apu.take_samples()
+        let mut samples = self.bus.apu.take_samples();
+        if let Some(msu) = &mut self.bus.cart.msu1 { msu.mix_into(&mut samples, self.bus.master_clock); }
+        samples
     }
 
     /// Press the reset button. The CPU restarts from the reset vector and the CPU-side I/O
@@ -133,6 +136,7 @@ impl Snes {
         }
         // Sound made before the jump would play after it: throw it away.
         self.bus.apu.take_samples();
+        if let Some(msu) = &mut self.bus.cart.msu1 { msu.forget_waiting(); }
         self.last_state_unused = s.unused();
         Ok(())
     }

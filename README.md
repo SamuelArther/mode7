@@ -9,7 +9,7 @@ A from-scratch Super Nintendo emulator by Samuel. Part of the same family as
 >
 > Pictures are in: the PPU draws all 8 background modes (including Mode 7 and hires),
 > sprites, windows and color math, one scanline at a time, driven by a master-clock beam
-> timer (H/V counters, NMI, IRQs, HDMA, DRAM refresh). 131 of PeterLemon's test ROMs match
+> timer (H/V counters, NMI, IRQs, HDMA, DRAM refresh). 142 of PeterLemon's test ROMs match
 > their reference screenshots pixel for pixel, and Super Mario World reaches its title screen.
 >
 > Sound is in: the SPC700 sound CPU passes all 256,000 SingleStepTests (every bus cycle),
@@ -81,6 +81,10 @@ Those belong to Nintendo, Seta and Capcom, so they aren't included. If you have 
 DSP and ST010/ST011, a copy stuck onto the end of the game file also works. Without it, the game won't start
 and Mode7 says which file is missing.
 
+**MSU-1** (the add-on from the SD2SNES/FXPak flash carts: CD-quality music and a big data file) works
+too: put `game.msu` and the music files `game-0.pcm`, `game-1.pcm`, ... next to `game.sfc`, and Mode7
+finds them. The XBand modem's keyboard is in as well (for test ROMs; there's no way to type on it yet).
+
 The sound computer's tiny 64-byte start-up program (the IPL) is built in: Mode7 has its own, written from
 scratch. If you put the real one in the firmware folder as `spc700.rom`, Mode7 uses that instead.
 
@@ -113,7 +117,8 @@ git clone --depth 1 https://github.com/PeterLemon/SNES.git tests/roms/peterlemon
 cargo test --release --test test_roms -- --nocapture
 ```
 
-It prints PASS/FAIL/SKIP for each ROM and saves our pictures in `tests/roms/out/`.
+It prints PASS/FAIL/SKIP for each ROM and saves our pictures in `tests/roms/out/`. The Bad Apple
+MSU-1 videos keep their `.msu` file zipped (`.msu.7z`): unzip it into the same folder first.
 
 More test ROMs check themselves and write the answer on the screen (`tests/text_roms.rs`; where to get
 them is at the top of that file), and `tests/undisbeliever.rs` runs undisbeliever's timing tests.
@@ -124,7 +129,7 @@ them is at the top of that file), and `tests/undisbeliever.rs` runs undisbelieve
 | --- | --- |
 | 65816 CPU, SingleStepTests | all 5,080,400 pass (registers, memory and every bus cycle) |
 | SPC700 sound CPU, SingleStepTests | all 256,000 pass |
-| PeterLemon's test ROMs (pictures) | 131 match pixel for pixel, none don't, 33 can't be compared (no screenshot, the screenshot needs controller input or MSU-1 files, or it isn't a real SNES picture: the original art, stretched after it was taken, or showing the screen on where a real SNES provably keeps it off -- each of those is checked every run) |
+| PeterLemon's test ROMs (pictures) | 142 match pixel for pixel, none don't. The ones that need a controller get their buttons pressed (found by searching for the presses that land on the screenshot), the XBand keyboard demo gets typed on, and the MSU-1 demos read their data files. 12 screenshots provably aren't real SNES pictures (the original art, stretched after it was taken, a different version of an MSU-1 video, or showing the screen on where a real SNES keeps it off -- each of those is checked every run), and 10 music demos have no picture and don't check themselves |
 | blargg's SPC700/DSP tests | all pass but one check: the built-in IPL isn't Nintendo's, so "verify IPL ROM" fails (it passes with the real `spc700.rom`) |
 | blargg's CPU/timer ROMs (exec_io, timers, mul/div timing, ADC/SBC...) | all pass |
 | gilyon's cputest-basic, cputest-full, spctest | all pass |

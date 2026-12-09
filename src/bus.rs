@@ -421,6 +421,7 @@ impl Bus {
                     self.latch_counters();
                 }
                 self.wrio = value;
+                self.joy.set_port2_iobit(value & 0x80 != 0);
             }
             0x4202 => self.alu.wrmpya = value,
             0x4203 => self.alu.start_multiply(value),

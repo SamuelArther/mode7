@@ -20,6 +20,7 @@ use crate::superfx::{self, SuperFx};
 use crate::upd7725::Upd7725;
 use crate::cx4::Cx4;
 use crate::st018::St018;
+use crate::msu1::Msu1;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MapMode {
@@ -346,6 +347,9 @@ pub struct Cart {
     /// Things the player should know about how the cartridge was loaded (like "using the
     /// wrong DSP firmware because the right one is missing"). The frontend prints them.
     pub warnings: Vec<String>,
+    /// The MSU-1 (src/msu1.rs), if the game came with its data file. It can sit next to
+    /// any other chip.
+    pub msu1: Option<Box<Msu1>>,
 }
 
 impl Cart {
@@ -475,7 +479,7 @@ impl Cart {
         if chip_kind(&header) == Some("SA-1") && best == MapMode::LoRom {
             chip = Chip::Sa1(Box::new(Sa1::new(header.is_pal())));
         }
-        Ok(Cart { rom: data, sram, map: best, header, had_copier_header, chip, warnings })
+        Ok(Cart { rom: data, sram, map: best, header, had_copier_header, chip, warnings, msu1: None })
     }
 
     /// The name of the extra chip, or None.
@@ -493,7 +497,9 @@ impl Cart {
 
     pub fn load(path: &std::path::Path) -> Result<Cart, String> {
         let data = std::fs::read(path).map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
-        Cart::from_bytes(data)
+        let mut cart = Cart::from_bytes(data)?;
+        cart.msu1 = Msu1::for_rom(path, cart.header.is_pal()).map(Box::new);
+        Ok(cart)
     }
 
     /// Does the checksum in the header match the ROM? (A mismatch can mean a bad dump or a hack.)
@@ -620,6 +626,7 @@ impl Cart {
     /// The CPU (or DMA) reads from the cartridge at master clock `now`. Addresses
     /// $2000-$5FFF of the system banks come here too, for chips that put registers there.
     pub fn cpu_read(&mut self, bank: u8, addr: u16, now: u64) -> Option<u8> {
+        if let Some(msu) = &mut self.msu1 && Msu1::owns(bank, addr) { return Some(msu.read(addr, now)); }
         if matches!(self.chip, Chip::None) { return self.read(bank, addr); }
         if matches!(self.chip, Chip::Sa1(_)) {
             self.sa1_meets_snes(bank, addr, now);
@@ -668,6 +675,7 @@ impl Cart {
 
     /// The CPU (or DMA) writes to the cartridge at master clock `now`.
     pub fn cpu_write(&mut self, bank: u8, addr: u16, value: u8, now: u64) {
+        if let Some(msu) = &mut self.msu1 && Msu1::owns(bank, addr) { return msu.write(addr, value, now); }
         if matches!(self.chip, Chip::None) { return self.write(bank, addr, value); }
         if matches!(self.chip, Chip::Sa1(_)) {
             self.sa1_meets_snes(bank, addr, now);
@@ -847,6 +855,7 @@ impl crate::state::Save for Cart {
             Chip::St018(c) => s.sub("st018", &mut **c),
             Chip::Sa1(c) => s.sub("sa1", &mut **c),
         }
+        if let Some(msu) = &mut self.msu1 { s.sub("msu1", &mut **msu); }
     }
 }
 

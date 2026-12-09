@@ -43,6 +43,65 @@ pub struct Joypads {
     auto_before: [u16; 4],
     /// When (master clock) the last automatic read started.
     auto_start: Option<u64>,
+    /// An X-Band keyboard plugged into port 2 instead of controller 2 (see `XbandKeyboard`).
+    pub xband_keyboard: Option<XbandKeyboard>,
+}
+
+/// The X-Band keyboard: a PC-style keyboard made for the X-Band modem (1995), plugged into
+/// controller port 2. Written from fullsnes ("SNES Controllers X-Band Keyboard").
+///
+/// It doesn't use the latch wire. Instead the SNES pulls port 2's I/O wire (IOBIT, $4201
+/// bit 7) low, and then every read of $4017 gives the next 2 bits at once, on the two
+/// data wires (bits 0 and 1), lowest bits first and upside down (a 1 bit reads as 0):
+/// - 8 bits: the ID, $78 ("x")
+/// - 4 bits: how many scancodes are coming (0-15)
+/// - 8 bits for each scancode.
+/// The scancodes are like a PC keyboard's: a key going down sends its code (like $15 for
+/// Q), and going up sends $F0 then the code. The keyboard keeps codes in a queue until
+/// the SNES reads them.
+#[derive(Default)]
+pub struct XbandKeyboard {
+    /// Scancodes waiting to be read. Whoever is typing adds them with `type_codes`.
+    pub queue: std::collections::VecDeque<u8>,
+    /// The bits of the transfer going on now (already upside down), 2 per read.
+    sending: Vec<u8>,
+    /// How many scancodes the transfer going on now is sending (they leave the queue
+    /// once the SNES has read the count).
+    count: usize,
+    /// The last thing the SNES set the I/O wire to.
+    iobit: bool,
+}
+
+impl XbandKeyboard {
+    /// A keyboard just plugged in. ($4201 starts out $FF, so the I/O wire starts high.)
+    pub fn new() -> XbandKeyboard { XbandKeyboard { iobit: true, ..Default::default() } }
+
+    pub fn type_codes(&mut self, codes: &[u8]) { self.queue.extend(codes); }
+
+    /// The I/O wire changed. Going low starts a new transfer.
+    fn set_iobit(&mut self, high: bool) {
+        if self.iobit && !high {
+            self.count = self.queue.len().min(15);
+            let mut bytes = vec![(0x78u16, 8), (self.count as u16, 4)];
+            bytes.extend(self.queue.iter().take(self.count).map(|&c| (c as u16, 8)));
+            self.sending.clear();
+            for (value, bits) in bytes {
+                for pair in (0..bits).step_by(2) {
+                    self.sending.push(!(value >> pair) as u8 & 3);
+                }
+            }
+            self.sending.reverse(); // so `pop` gives the next pair
+        }
+        self.iobit = high;
+    }
+
+    /// A read of $4017: the next 2 bits.
+    fn read(&mut self) -> u8 {
+        let Some(pair) = self.sending.pop() else { return 3 };
+        // ID (4 pairs) + count (2 pairs) are done: the codes counted are on their way.
+        if self.sending.len() == self.count * 4 { self.queue.drain(..self.count); }
+        pair
+    }
 }
 
 impl Default for Joypads {
@@ -59,6 +118,7 @@ impl Joypads {
             auto_result: [0; 4],
             auto_before: [0; 4],
             auto_start: None,
+            xband_keyboard: None,
         }
     }
 
@@ -77,6 +137,7 @@ impl Joypads {
     /// Read one bit from controller port 1 ($4016) or 2 ($4017).
     /// Bit 0 = the first controller on that port, bit 1 = the second (through a multitap).
     pub fn read_port(&mut self, port: usize) -> u8 {
+        if port == 1 && let Some(kb) = &mut self.xband_keyboard { return kb.read(); }
         if self.strobe { self.latch(); }
         let mut v = 0;
         for (bit, pad) in [(0, port), (1, port + 2)] {
@@ -85,6 +146,11 @@ impl Joypads {
             self.shift[pad] = self.shift[pad] << 1 | self.connected[pad] as u16;
         }
         v
+    }
+
+    /// The SNES changed port 2's I/O wire ($4201 bit 7).
+    pub fn set_port2_iobit(&mut self, high: bool) {
+        if let Some(kb) = &mut self.xband_keyboard { kb.set_iobit(high); }
     }
 
     /// The automatic read starting at master clock `now`.
@@ -145,6 +211,31 @@ mod tests {
         j.buttons[1] = B;
         j.write_strobe(1);
         for _ in 0..5 { assert_eq!(j.read_port(1) & 1, 1); }
+    }
+
+    /// The X-Band keyboard sends its ID, the count, then the codes, 2 bits per read,
+    /// upside down, when the I/O wire goes low (fullsnes' getbits routine reads it back).
+    #[test]
+    fn xband_keyboard_transfer() {
+        let mut j = Joypads::new();
+        j.xband_keyboard = Some(XbandKeyboard::new());
+        j.xband_keyboard.as_mut().unwrap().type_codes(&[0x15, 0xf0, 0x15]);
+        let getbits = |j: &mut Joypads, n: u32| {
+            let mut x = 0u8;
+            for _ in 0..n / 2 { x = x >> 2 | j.read_port(1) << 6; }
+            (x ^ 0xff) >> (8 - n)
+        };
+        j.set_port2_iobit(false);
+        assert_eq!(getbits(&mut j, 8), 0x78);
+        assert_eq!(getbits(&mut j, 4), 3);
+        assert!(j.xband_keyboard.as_ref().unwrap().queue.is_empty());
+        let codes: Vec<u8> = (0..3).map(|_| getbits(&mut j, 8)).collect();
+        assert_eq!(codes, [0x15, 0xf0, 0x15]);
+        // Next time: nothing waiting.
+        j.set_port2_iobit(true);
+        j.set_port2_iobit(false);
+        assert_eq!(getbits(&mut j, 8), 0x78);
+        assert_eq!(getbits(&mut j, 4), 0);
     }
 
     #[test]
