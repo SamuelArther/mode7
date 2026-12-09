@@ -15,6 +15,7 @@
 //! The header's cartridge type byte says which one; see `Chip`.
 
 use std::fmt;
+use crate::sa1::{self, Sa1};
 use crate::superfx::{self, SuperFx};
 use crate::upd7725::Upd7725;
 
@@ -251,7 +252,14 @@ pub enum Chip {
     /// A DSP-1/2/3/4 (Pilotwings, Super Mario Kart, Dungeon Master, SD Gundam GX, Top Gear
     /// 3000...): a NEC uPD77C25 running Nintendo's firmware, and where its ports sit.
     Dsp(Box<Upd7725>, DspPorts),
+    /// The SA-1 (Super Mario RPG, Kirby Super Star, Kirby's Dream Land 3, PGA Tour 96,
+    /// Marvelous...): a second, faster 65816. Its BW-RAM is the cartridge's `sram`.
+    Sa1(Box<Sa1>),
 }
+
+/// How long one SNES CPU access to the cartridge lasts (slow ROM speed), in master clocks.
+/// While it's going on, the SA-1 has to wait if it wants the same memory.
+const SNES_ACCESS: u64 = 8;
 
 /// Where the DSP's two ports (DR = data, SR = status) show up for the SNES.
 #[derive(Clone, Copy, Debug)]
@@ -308,6 +316,7 @@ fn chip_kind(header: &Header) -> Option<&'static str> {
     match header.cart_type >> 4 {
         0x0 if header.cart_type <= 0x06 => Some("DSP"),
         0x1 => Some("Super FX"),
+        0x3 => Some("SA-1"),
         _ => None,
     }
 }
@@ -393,6 +402,9 @@ impl Cart {
             };
             chip = Chip::Dsp(Box::new(dsp), ports);
         }
+        if chip_kind(&header) == Some("SA-1") && best == MapMode::LoRom {
+            chip = Chip::Sa1(Box::new(Sa1::new(header.is_pal())));
+        }
         Ok(Cart { rom: data, sram, map: best, header, had_copier_header, chip })
     }
 
@@ -402,6 +414,7 @@ impl Cart {
             Chip::None => None,
             Chip::SuperFx(_) => Some("Super FX"),
             Chip::Dsp(..) => Some("DSP"),
+            Chip::Sa1(_) => Some("SA-1"),
         }
     }
 
@@ -459,6 +472,7 @@ impl Cart {
             Chip::None => {}
             Chip::SuperFx(fx) => fx.run_until(&mut superfx::Mem { rom: &self.rom, ram: &mut self.sram }, now),
             Chip::Dsp(dsp, _) => dsp.run_until(now),
+            Chip::Sa1(sa1) => sa1.run_until(&self.rom, &mut self.sram, now),
         }
     }
 
@@ -468,6 +482,7 @@ impl Cart {
             Chip::None => false,
             Chip::SuperFx(fx) => fx.irq_line(),
             Chip::Dsp(..) => false,
+            Chip::Sa1(sa1) => sa1.snes_irq(),
         }
     }
 
@@ -477,6 +492,26 @@ impl Cart {
             Chip::None => {}
             Chip::SuperFx(fx) => fx.reset(),
             Chip::Dsp(dsp, _) => dsp.reset(),
+            Chip::Sa1(sa1) => sa1.reset(),
+        }
+    }
+
+    /// The SNES CPU reads an interrupt vector: some chips hand it a different one.
+    pub fn vector_override(&self, addr: u32) -> Option<u8> {
+        match &self.chip {
+            Chip::Sa1(sa1) if addr >> 16 == 0 => sa1.snes_vector(addr as u16),
+            _ => None,
+        }
+    }
+
+    /// The SA-1 runs until the SNES's access starts; then that part of the cartridge is
+    /// busy (for the SA-1) until the access ends.
+    fn sa1_meets_snes(&mut self, bank: u8, addr: u16, now: u64) {
+        let Chip::Sa1(sa1) = &mut self.chip else { return };
+        sa1.run_until(&self.rom, &mut self.sram, now.saturating_sub(SNES_ACCESS));
+        let region = Sa1::snes_region(bank, addr);
+        if matches!(region, sa1::Region::Rom | sa1::Region::Bwram | sa1::Region::Iram) {
+            sa1.io.snes_busy = (region, now);
         }
     }
 
@@ -484,9 +519,14 @@ impl Cart {
     /// $2000-$5FFF of the system banks come here too, for chips that put registers there.
     pub fn cpu_read(&mut self, bank: u8, addr: u16, now: u64) -> Option<u8> {
         if matches!(self.chip, Chip::None) { return self.read(bank, addr); }
-        self.run_chip(now);
+        if matches!(self.chip, Chip::Sa1(_)) {
+            self.sa1_meets_snes(bank, addr, now);
+        } else {
+            self.run_chip(now);
+        }
         match &mut self.chip {
             Chip::None => None,
+            Chip::Sa1(sa1) => sa1.snes_read(&self.rom, &self.sram, bank, addr),
             Chip::SuperFx(fx) => {
                 let b = bank & 0x7f;
                 let ram_at = |offset: usize, ram: &[u8]| ram.get(mirror(offset, ram.len())).copied();
@@ -513,9 +553,14 @@ impl Cart {
     /// The CPU (or DMA) writes to the cartridge at master clock `now`.
     pub fn cpu_write(&mut self, bank: u8, addr: u16, value: u8, now: u64) {
         if matches!(self.chip, Chip::None) { return self.write(bank, addr, value); }
-        self.run_chip(now);
+        if matches!(self.chip, Chip::Sa1(_)) {
+            self.sa1_meets_snes(bank, addr, now);
+        } else {
+            self.run_chip(now);
+        }
         match &mut self.chip {
             Chip::None => {}
+            Chip::Sa1(sa1) => sa1.snes_write(&self.rom, &mut self.sram, bank, addr, value),
             Chip::SuperFx(fx) => {
                 let b = bank & 0x7f;
                 let ram_len = self.sram.len();
