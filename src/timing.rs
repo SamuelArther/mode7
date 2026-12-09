@@ -218,7 +218,9 @@ impl Bus {
             JOYPAD_AT if first_vblank_line && self.nmitimen & 1 != 0 => {
                 self.joy.start_auto_read(self.master_clock);
             }
-            HDMA_INIT_AT if v == 0 && self.dma_byte_busy => self.hdma_init_waiting = true,
+            // HDMA's start-of-frame setup cuts right in, unless a general DMA is copying
+            // a byte: then it waits for the byte to finish.
+            HDMA_INIT_AT if v == 0 && self.general_dma_running => self.hdma_init_waiting = true,
             HDMA_INIT_AT if v == 0 => self.hdma_init(),
             DRAW_START_AT if v >= 1 && !self.in_vblank => self.ppu.start_line(v),
             // HDMA makes time pass, so it goes last.
@@ -226,7 +228,9 @@ impl Bus {
                 // The beam has passed the last pixel: finish the line before HDMA
                 // changes things for the next one.
                 self.ppu.finish_line();
-                if self.dma_byte_busy { self.hdma_line_waiting = true; } else { self.hdma_line(); }
+                // Each line's copies wait for the CPU to hand over the bus (see
+                // `hdma_handover`), or for a general DMA's byte to finish.
+                self.hdma_line_waiting = true;
             }
             _ => {}
         }

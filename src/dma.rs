@@ -120,6 +120,11 @@ impl Bus {
     /// Copy one byte between the A-bus and the B-bus, in the channel's direction. 8 master cycles.
     fn dma_copy_byte(&mut self, b_to_a: bool, a_full: u32, b_reg: u8) {
         self.dma_tick(8);
+        self.dma_move_byte(b_to_a, a_full, b_reg);
+    }
+
+    /// The copy itself, with no time passing.
+    fn dma_move_byte(&mut self, b_to_a: bool, a_full: u32, b_reg: u8) {
         // The WRAM port ($2180) can't be used to copy WRAM to WRAM: WRAM can't be read
         // and written in the same moment. Copying WRAM -> $2180 writes nothing. The other
         // way ($2180 -> WRAM) does write the WRAM byte, but not with real data: byuu's
@@ -158,9 +163,10 @@ impl Bus {
     pub fn run_general_dma(&mut self, enable: u8) {
         if enable == 0 { return; }
         let paused_at = self.master_clock;
-        // DMA starts lined up with an 8-cycle boundary, then has 8 cycles of setup.
-        let to_boundary = (8 - self.master_clock % 8) % 8;
-        self.dma_tick(to_boundary + 8);
+        // DMA starts at the DMA unit's next 8-cycle tick, then has 8 cycles of setup.
+        let to_tick = self.to_next_dma_tick();
+        self.dma_tick(to_tick + 8);
+        self.general_dma_running = true;
         for c in self.dma.iter_mut() { c.hdma_stopped_dma = false; }
         for ch in 0..8 {
             if enable & (1 << ch) == 0 { continue; }
@@ -172,9 +178,7 @@ impl Bus {
                 let c = self.dma[ch];
                 let offset = c.pattern()[position % c.pattern().len()];
                 let a_full = (c.a_bank as u32) << 16 | c.a_addr as u32;
-                self.dma_byte_busy = true;
                 self.dma_copy_byte(c.b_to_a(), a_full, c.b_addr.wrapping_add(offset));
-                self.dma_byte_busy = false;
                 // Step the A-bus address (it never leaves its bank).
                 let c = &mut self.dma[ch];
                 match (c.control >> 3) & 3 {
@@ -190,6 +194,7 @@ impl Bus {
                 if self.dma[ch].count == 0 { break; }
             }
         }
+        self.general_dma_running = false;
         // The CPU then waits to line back up with its own clock: it starts again a whole
         // number of its cycles after it was paused (anomie). Its cycle here is the one that
         // wrote $420B: an I/O register, 6 master cycles.
@@ -205,11 +210,14 @@ impl Bus {
     /// starts working on the next line, from wherever its table address ($43x8) and line
     /// counter ($43xA) are (fullsnes/anomie: HDMA can be started mid-frame that way).
     pub fn hdma_init(&mut self) {
-        // Setting up HDMA has the same start-up cost as an HDMA line (if any channel is on):
-        // line up with the DMA unit's 8-cycle clock, then 18 cycles.
+        // The start-up cost (if any channel is on). Cutting into a general DMA, it's 18
+        // cycles, like a line. Otherwise it cuts right in (no hand-over from the CPU like a
+        // line), waits until the DMA unit's clock is on a tick (0-7 cycles: no wait if it's
+        // on one right now), then takes 18 cycles. (byuu's test_hdma test 1 and
+        // PeterLemon's StarWars screenshot, both from a real SNES, need exactly this.)
         if self.hdma_enable != 0 {
-            self.dma_align();
-            self.dma_tick(18);
+            let to_tick = if self.general_dma_running { 0 } else { (8 - self.master_clock % 8) % 8 };
+            self.dma_tick(to_tick + 18);
         }
         for ch in 0..8 {
             self.dma[ch].hdma_done = false;
@@ -263,16 +271,14 @@ impl Bus {
 
     /// HDMA for one scanline. The future PPU calls this near the end of each visible line.
     pub fn hdma_line(&mut self) {
-        let active = (0..8).any(|ch| self.hdma_enable & (1 << ch) != 0 && !self.dma[ch].hdma_done);
-        if !active { return; }
-        // HDMA setup: line up with the DMA unit's 8-cycle clock, then 18 cycles.
-        self.dma_align();
-        self.dma_tick(18);
+        if !self.hdma_line_active() { return; }
+        self.hdma_line_start_up();
         let on = |bus: &Bus, ch: usize| bus.hdma_enable & (1 << ch) != 0 && !bus.dma[ch].hdma_done;
-        // First every channel copies its bytes (8 cycles per channel, plus 8 per byte)...
+        // First every channel copies its bytes, 8 cycles each, with the B-bus access
+        // halfway through (byuu's test_hdmatiming latches the H counter through $2137
+        // from channel 0, then from channel 7: they're 7 bytes apart, nothing more)...
         for ch in 0..8 {
             if !on(self, ch) { continue; }
-            self.dma_tick(8);
             let c = self.dma[ch];
             if c.hdma_do_transfer {
                 self.dma[ch].hdma_stopped_dma = true;
@@ -287,15 +293,18 @@ impl Bus {
                         self.dma[ch].table_addr = c.table_addr.wrapping_add(1);
                         (c.a_bank as u32) << 16 | c.table_addr as u32
                     };
-                    self.dma_copy_byte(c.b_to_a(), a_full, c.b_addr.wrapping_add(offset));
+                    self.dma_tick(4);
+                    self.dma_move_byte(c.b_to_a(), a_full, c.b_addr.wrapping_add(offset));
+                    self.dma_tick(4);
                 }
             }
         }
-        // ...then every channel counts down its lines, and reads its next table entry if
-        // it's time. (byuu's test_hdmatiming: the copies and the line loads aren't mixed
-        // channel by channel, and loading a line count costs no extra time here.)
+        // ...then every channel spends 8 cycles counting down its lines and, if it's
+        // time, reading its next table entry. (The copies and the line loads aren't mixed
+        // channel by channel: byuu's test_hdmatiming.)
         for ch in 0..8 {
             if !on(self, ch) { continue; }
+            self.dma_tick(8);
             // Count down the lines. Bit 7 (repeat) says whether to copy again next line.
             let c = &mut self.dma[ch];
             c.line_counter = c.line_counter.wrapping_sub(1);
@@ -306,10 +315,29 @@ impl Bus {
         }
     }
 
+    /// Is any HDMA channel on and not finished with its table yet?
+    pub fn hdma_line_active(&self) -> bool {
+        (0..8).any(|ch| self.hdma_enable & (1 << ch) != 0 && !self.dma[ch].hdma_done)
+    }
+
+    /// An HDMA line's start-up cost. Cutting into a general DMA (which is already lined
+    /// up with the DMA unit's ticks), it's 18 cycles. Taking the bus from the CPU (see
+    /// `hdma_handover`), it waits for the next tick, then takes 8 cycles. Measured with
+    /// byuu's test_hdmasync and test_hdmatiming, both recorded on a real SNES.
+    fn hdma_line_start_up(&mut self) {
+        if self.general_dma_running {
+            self.dma_tick(18);
+        } else {
+            let to_tick = self.to_next_dma_tick();
+            self.dma_tick(to_tick + 8);
+        }
+    }
+
     /// The DMA unit runs on its own clock that ticks every 8 master cycles (counted from
-    /// power-on). HDMA waits for the next tick before it starts, like general DMA does.
-    fn dma_align(&mut self) {
-        self.dma_tick((8 - self.master_clock % 8) % 8);
+    /// power-on). A general DMA and an HDMA line start at its next tick: 1 to 8 cycles
+    /// away (when it's ticking right now, the next one; byuu's test_hdmatiming test 11).
+    fn to_next_dma_tick(&self) -> u64 {
+        8 - self.master_clock % 8
     }
 }
 
@@ -336,7 +364,8 @@ mod tests {
             bus.dma[2].write(reg, v);
         }
         bus.hdma_enable = 0x04;
-        bus.add_clock(1364 * 3);
+        // (HDMA lines wait for the CPU to hand over the bus, so the CPU has to be running.)
+        for _ in 0..1364 * 3 / 6 { crate::cpu::Bus::idle(&mut bus); }
         // The line counter was 0, so the first line counts it down to $FF ("repeat", 127 lines)
         // and copies from the table address on every line after that.
         assert!(bus.b_bus_log.contains(&(0x32, 0x01)), "{:?}", bus.b_bus_log);
@@ -466,7 +495,9 @@ mod tests {
         let before = bus.master_clock;
         bus.run_general_dma(1);
         let spent = bus.master_clock - before;
-        assert!((808..=824).contains(&spent), "spent {spent}");
+        // 1-8 cycles to the DMA unit's next tick, 8 to start, 8 for the channel, 800 for
+        // the bytes, then 0-5 for the CPU to line back up with its 6-cycle clock.
+        assert!((817..=829).contains(&spent), "spent {spent}");
     }
 
     #[test]

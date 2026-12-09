@@ -98,12 +98,21 @@ fn blargg_spc_tests() {
     });
 }
 
-/// spc_smp's last test, "verify IPL ROM", checks that the boot ROM is byte for byte
-/// Nintendo's. Mode7 doesn't include Nintendo's boot ROM (it's their code); it has its own
-/// program that does the same job (src/apu.rs), unless you put a copy of the real one in
-/// ~/.mode7/firmware/spc700.rom. So with our own boot ROM that one check must fail, and
-/// it's allowed only if: it's the one and only failure, it's the last test (so every other
-/// test ran and passed), and the bytes it printed are exactly our boot ROM.
+/// spc_smp's last test, "verify IPL ROM", is the one allowed exception, and here's why
+/// it can't pass with our own boot ROM:
+///
+/// - The test reads the 64 bytes at $FFC0-$FFFF and compares them with a copy of
+///   Nintendo's boot ROM stored inside the test (it prints our bytes when they differ).
+///   It doesn't check what the program *does*, only that it's those exact bytes.
+/// - Nintendo's boot ROM is Nintendo's code, so Mode7 can't include it. Our boot ROM
+///   (src/apu.rs) was written from scratch from the documented upload protocol and does
+///   the same job (every other test in spc_smp, and every game, loads through it). Any
+///   program that isn't a byte-for-byte copy fails this check, by design. Passing it would
+///   mean copying Nintendo's code.
+/// - So it's allowed only when: there's no real spc700.rom in the firmware folder (with
+///   one, Mode7 uses it, see `apu::boot_rom_in`, and the whole test must pass), it's the one
+///   and only failure, it's the last test (so every other test ran and passed), and the
+///   bytes it printed are exactly our boot ROM.
 fn ipl_check_is_the_only_failure(text: &[String]) -> bool {
     let firmware = mode7::cart::firmware_dir().join("spc700.rom");
     if firmware.exists() { return false; }
@@ -263,13 +272,15 @@ fn byuu_stp_tests() {
         "snestest_082506/test_dma.smc", "snestest_082506/test_hdma.smc", "snestest_082506/test_irq.smc",
         "snestest_082506/test_nmi.smc", "snestest_082506/test_vram.smc", "test_dmavalid_v01/test_dmavalid.smc",
         "test_hdmadisable/test_hdmadisable.smc", "test_mdrhdma/test_dma.smc", "test_mdrhdma/test_dmasync.smc",
-        "test_mdrhdma/test_hdma.smc", "test_mul/test_mul.sfc",
+        "test_mdrhdma/test_hdma.smc", "test_mul/test_mul.sfc", "test_hdma/test_hdmatiming.smc",
+        // (test_hdmasync runs 512 HDMA tests, one per frame, so it needs about 1030 frames.)
+        "test_hdmasync/test_hdmasync.smc",
     ];
     let mut failed = Vec::new();
     for name in roms {
         let Some(path) = rom(&format!("higan/jonasquinn-test-roms/{name}")) else { continue };
         let mut snes = Snes::new(Cart::load(&path).unwrap());
-        for _ in 0..600 {
+        for _ in 0..1200 {
             if snes.cpu.stopped { break; }
             snes.run_frame();
         }

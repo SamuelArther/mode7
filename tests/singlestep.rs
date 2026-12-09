@@ -192,12 +192,24 @@ fn run_test(test: &Json) -> (bool, bool, String) {
 
     // The expected bus cycles. WAI and STP end with a marker "cycle" with no address
     // (meaning "the chip is now asleep"), which isn't a real cycle.
-    let expected: Vec<Cycle> = test.get("cycles").arr().iter().filter_map(|c| {
+    let pc = (cpu.pbr as u32) << 16 | cpu.pc as u32;
+    let wdm = bus.mem.get(&pc) == Some(&0x42);
+    let expected: Vec<Cycle> = test.get("cycles").arr().iter().enumerate().filter_map(|(i, c)| {
         let c = c.arr();
         let addr = c[0].num()?;
         let flags = c[2].str().as_bytes();
         let write = flags[3] == b'w';
         let active = flags[0] == b'd' || flags[1] == b'p' || flags[2] == b'v';
+        // The other place we trust a real SNES: WDM ($42). These files make its second
+        // cycle an idle one; on a real SNES it reads the operand byte at PC+1. Proof:
+        // byuu's test_hdmatiming (results recorded on a real SNES) puts 3 WDMs in front of
+        // a run of NOPs on purpose, to move the CPU's cycles against HDMA ("CPU sync
+        // cycle = 8"). An idle cycle is always 6 master clocks on the SNES, so 3 WDMs of
+        // fetch + idle (8 + 6) would line up exactly like 3 NOPs and change nothing; its
+        // test 2 only comes out right when WDM's second cycle is an 8-clock ROM read.
+        // Everything else about these WDM tests (registers, memory, cycle count) is
+        // still checked.
+        if wdm && i == 1 { return Some(Cycle::Read(addr, *bus.mem.get(&addr).unwrap_or(&0))); }
         Some(if write {
             Cycle::Write(addr, c[1].num().unwrap_or(0) as u8)
         } else if active {

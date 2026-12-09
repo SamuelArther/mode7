@@ -129,14 +129,13 @@ them is at the top of that file), and `tests/undisbeliever.rs` runs undisbelieve
 | blargg's CPU/timer ROMs (exec_io, timers, mul/div timing, ADC/SBC...) | all pass |
 | gilyon's cputest-basic, cputest-full, spctest | all pass |
 | Sour's dma_irq_test | matches real hardware |
-| byuu's snestest (DMA, HDMA, IRQ, NMI, VRAM), test_dmavalid, test_hdmadisable, test_mdrhdma, test_mul | all pass |
+| byuu's snestest (DMA, HDMA, IRQ, NMI, VRAM), test_dmavalid, test_hdmadisable, test_mdrhdma, test_mul, test_hdmatiming, test_hdmasync | all pass |
 | undisbeliever's timing tests | all pass |
 | Overload's cx4test | all 7 pass |
 | ST010 / ST011 / ST018 firmware | multiply, RAM self tests, and the ST018's own ROM checksums all come out right |
 
 Still to fix: the 4 pictures above (3 Super FX pictures where a DMA on line 17 runs about 100 cycles late,
-and an interlace font picture), and byuu's test_hdmatiming and test_hdmasync, which check HDMA and DMA timing
-down to the clock.
+and an interlace font picture).
 
 ## The goal
 

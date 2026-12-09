@@ -1078,10 +1078,10 @@ impl Cpu {
             // ===== everything else =====
             0xea => bus.idle(),         // NOP
             0x42 => {
-                // WDM: a reserved 2-byte "do nothing". The chip skips its second byte
-                // without even reading it.
-                bus.idle();
-                self.pc = self.pc.wrapping_add(1);
+                // WDM: a reserved 2-byte "do nothing". The chip reads its second byte
+                // like any other operand and ignores it (byuu's test_hdmatiming test 2
+                // uses 3 WDMs to shift the CPU by 3 reads, not 3 idle cycles).
+                self.fetch(bus);
             }
             0xcb => {
                 // WAI: sleep until an interrupt

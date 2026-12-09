@@ -27,6 +27,13 @@ use crate::spc700::{self, Spc700};
 ///    0, and waits for us to copy the number back. When port 0 changes to anything that
 ///    isn't the next number, that's a new command (step 3 again).
 /// The program sits exactly in 64 bytes, with the reset address $FFC0 in the last two.
+/// The real boot ROM from a firmware folder (`spc700.rom`, exactly 64 bytes), if it's
+/// there. Mode7 uses it instead of its own whenever it finds one.
+pub fn boot_rom_in(dir: &std::path::Path) -> Option<[u8; 64]> {
+    let bytes = std::fs::read(dir.join("spc700.rom")).ok()?;
+    <[u8; 64]>::try_from(bytes.as_slice()).ok()
+}
+
 #[rustfmt::skip]
 pub static IPL_ROM: [u8; 64] = [
     0xcd, 0xef,             // FFC0       mov x,#$ef       stack at $01EF,
@@ -338,6 +345,9 @@ impl Apu {
         apu
     }
 
+    /// Which boot ROM is in use right now.
+    pub fn boot_rom(&self) -> &[u8; 64] { &self.bus.ipl }
+
     /// Use a different 64-byte boot ROM (a copy of the real one, from the firmware folder)
     /// and start again from power on.
     pub fn use_boot_rom(&mut self, rom: [u8; 64]) {
@@ -479,6 +489,32 @@ mod tests {
         apu.bus.ram[0x200..0x200 + code.len()].copy_from_slice(code);
         apu.cpu.pc = 0x200;
         apu
+    }
+
+    /// A real spc700.rom in the firmware folder is found and used instead of ours; a file
+    /// of the wrong size is ignored.
+    #[test]
+    fn real_boot_rom_is_used_when_present() {
+        let dir = std::env::temp_dir().join(format!("mode7-ipl-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(boot_rom_in(&dir), None, "no file: our own");
+        std::fs::write(dir.join("spc700.rom"), [0x12; 63]).unwrap();
+        assert_eq!(boot_rom_in(&dir), None, "wrong size: ignored");
+        // A stand-in "real" ROM: it jumps straight to itself (bra $FFC0).
+        let mut real = [0u8; 64];
+        real[0] = 0x2f;
+        real[1] = 0xfe;
+        real[62] = 0xc0;
+        real[63] = 0xff;
+        std::fs::write(dir.join("spc700.rom"), real).unwrap();
+        let found = boot_rom_in(&dir).expect("found");
+        let mut apu = Apu::new();
+        apu.use_boot_rom(found);
+        assert_eq!(apu.boot_rom(), &real);
+        apu.run_cycles(1000);
+        assert_eq!(apu.cpu.pc, 0xffc0, "it runs the file's program");
+        assert_ne!(apu.read_port(0), 0xaa, "not ours (ours says hello with $AA)");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

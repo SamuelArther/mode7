@@ -97,13 +97,15 @@ pub struct Bus {
     pub pending_nmi: bool,
     pub pending_irq: bool,
     pub snapshot_taken: bool,
-    /// A DMA byte is being copied right now. HDMA can't cut into the middle of one: if
-    /// its time comes, it waits for the byte to finish (the two `waiting` flags remember
-    /// that it's waiting). All three are always false between instructions, so save
-    /// states don't need them.
-    pub dma_byte_busy: bool,
+    /// A general DMA ($420B) is running. HDMA cuts in between its bytes. Always false
+    /// between instructions, so save states don't need it.
+    pub general_dma_running: bool,
+    /// HDMA's time has come (the start-of-frame setup, or a line's copies) and it's
+    /// waiting for the bus: from a general DMA, or (a line) from the CPU (`hdma_handover`).
     pub hdma_init_waiting: bool,
     pub hdma_line_waiting: bool,
+    /// A CPU cycle has started since HDMA began waiting: the next one hands the bus over.
+    pub hdma_armed: bool,
 
     /// The sound computer (SPC700 + DSP). The CPU talks to it through $2140-$2143.
     pub apu: Apu,
@@ -143,16 +145,16 @@ impl Bus {
             pending_nmi: false,
             pending_irq: false,
             snapshot_taken: false,
-            dma_byte_busy: false,
+            general_dma_running: false,
             hdma_init_waiting: false,
             hdma_line_waiting: false,
+            hdma_armed: false,
             apu: {
                 let mut apu = Apu::new();
                 apu.set_pal(pal);
                 // Nintendo's own boot ROM, if you have a copy: ~/.mode7/firmware/spc700.rom.
                 // Without it, our own boot program does the same job.
-                let ipl = std::fs::read(crate::cart::firmware_dir().join("spc700.rom")).ok();
-                if let Some(rom) = ipl.and_then(|b| <[u8; 64]>::try_from(b.as_slice()).ok()) { apu.use_boot_rom(rom); }
+                if let Some(rom) = crate::apu::boot_rom_in(&crate::cart::firmware_dir()) { apu.use_boot_rom(rom); }
                 apu
             },
             log_b_bus: false,
@@ -182,14 +184,45 @@ impl Bus {
         }
     }
 
+    /// HDMA only takes the bus from the CPU at the start of a CPU cycle, and not at the
+    /// first one: the first cycle start after HDMA's time comes gets things ready, and the
+    /// one after that hands the bus over. When HDMA is done, the CPU waits until a whole
+    /// number of the cycle it's about to start (`cycles` long) has gone by since the hand-
+    /// over (if it already has, it waits one more whole cycle), then starts it. byuu's test_hdmasync and
+    /// test_hdmatiming, both recorded on a real SNES, only line up with exactly this.
+    fn hdma_handover(&mut self, cycles: u64) {
+        // (The start-of-frame setup doesn't wait like this. It only waits when a general
+        // DMA has the bus, and the DMA normally runs it; this is in case it didn't.)
+        if self.hdma_init_waiting {
+            self.hdma_init_waiting = false;
+            self.hdma_init();
+        }
+        if self.hdma_line_waiting && !self.hdma_line_active() { self.hdma_line_waiting = false; }
+        if !self.hdma_line_waiting {
+            self.hdma_armed = false;
+            return;
+        }
+        if !self.hdma_armed {
+            self.hdma_armed = true;
+            return;
+        }
+        self.hdma_armed = false;
+        let handed_over_at = self.master_clock;
+        self.hdma_line_waiting = false;
+        self.hdma_line();
+        let paused_for = self.master_clock - handed_over_at;
+        self.add_clock(cycles - paused_for % cycles);
+    }
+
     /// One CPU cycle of `cycles` master clocks goes by.
     fn cpu_tick(&mut self, cycles: u64) {
-        self.cpu_cycle_start();
+        self.cpu_cycle_start(cycles);
         self.add_clock(cycles);
     }
 
     /// The start of a CPU cycle: this is when the CPU looks at the interrupt wires.
-    fn cpu_cycle_start(&mut self) {
+    fn cpu_cycle_start(&mut self, cycles: u64) {
+        self.hdma_handover(cycles);
         if self.snapshot_taken {
             self.snapshot_taken = false;
             (self.poll_nmi, self.poll_irq) = (self.pending_nmi, self.pending_irq);
@@ -414,7 +447,7 @@ impl cpu::Bus for Bus {
     // mul_timing/div_timing, checked on a real SNES).
     fn read(&mut self, addr: u32) -> u8 {
         let c = self.access_cycles(addr);
-        self.cpu_cycle_start();
+        self.cpu_cycle_start(c);
         self.add_clock(c - READ_BEFORE_END);
         let v = self.read_byte(addr).unwrap_or(self.mdr);
         self.add_clock(READ_BEFORE_END);
@@ -604,7 +637,8 @@ impl crate::state::Save for Bus {
     fn state(&mut self, s: &mut crate::state::State) {
         crate::save_fields!(s, self, wram, wram_port_addr, mdr, master_clock, nmitimen, wrio, htime, vtime,
             fast_rom, hdma_enable, nmi_flag, irq_flag, in_vblank, poll_nmi, poll_irq, poll_hold,
-            irq_flag_at, nmi_flag_at, pending_nmi, pending_irq, snapshot_taken);
+            irq_flag_at, nmi_flag_at, pending_nmi, pending_irq, snapshot_taken,
+            hdma_init_waiting, hdma_line_waiting, hdma_armed);
         s.sub("cart", &mut self.cart);
         s.sub("alu", &mut self.alu);
         s.subs("dma", &mut self.dma);
