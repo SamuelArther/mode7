@@ -111,6 +111,11 @@ pub struct Sa1Io {
     /// The result: up to 40 bits.
     pub mr: u64,
     pub overflow: bool,
+    /// The math unit takes a moment: 5 SA-1 cycles to multiply or divide, 6 to multiply
+    /// and add (fullsnes). Until master clock `math_done_at`, reading the result still
+    /// gives the old one (`mr_before`).
+    math_done_at: u64,
+    mr_before: u64,
 
     // ----- bit stream reader -----
     pub vbd: u8,
@@ -282,7 +287,7 @@ impl Sa1Io {
             mmc: [0, 1, 2, 3], bmaps: 0, bmap: 0, sbwe: 0, cbwe: 0, bwpa: 0xff, siwp: 0, ciwp: 0, bbf: 0,
             dcnt: 0, cdma: 0, sda: 0, dda: 0, dtc: 0, brf: [0; 16], cc1_active: false, cc2_row: 0, cc2_tile: 0,
             dma_done_at: None,
-            mcnt: 0, ma: 0, mb: 0, mr: 0, overflow: false,
+            mcnt: 0, ma: 0, mb: 0, mr: 0, overflow: false, math_done_at: 0, mr_before: 0,
             vbd: 0, vda: 0, vbit: 0,
             clock: 0, snes_busy: (Region::None, 0), mdr: 0,
         }
@@ -369,7 +374,10 @@ impl Sa1Io {
             0x2303 => (self.latched_h >> 8) as u8,
             0x2304 => self.latched_v as u8,
             0x2305 => (self.latched_v >> 8) as u8,
-            0x2306..=0x230a => (self.mr >> ((addr - 0x2306) * 8)) as u8,
+            0x2306..=0x230a => {
+                let mr = if self.clock < self.math_done_at { self.mr_before } else { self.mr };
+                (mr >> ((addr - 0x2306) * 8)) as u8
+            }
             0x230b => (self.overflow as u8) << 7,
             0x230c => self.bit_stream(rom) as u8,
             0x230d => {
@@ -512,6 +520,9 @@ impl Sa1Io {
     // ---------- math ----------
 
     fn do_math(&mut self) {
+        // (an SA-1 cycle is 2 master clocks)
+        if self.clock >= self.math_done_at { self.mr_before = self.mr; }
+        self.math_done_at = self.clock + if self.mcnt & 2 != 0 { 6 * 2 } else { 5 * 2 };
         let a = self.ma as i16 as i64;
         let b = self.mb as i16 as i64;
         match self.mcnt & 3 {
@@ -873,6 +884,23 @@ mod tests {
         assert_eq!(io.rom_offset(0x40, 0x8000), None);
     }
 
+    /// The result shows up 5 SA-1 cycles (10 master clocks) after the start; before that,
+    /// MR still reads the old result.
+    #[test]
+    fn math_takes_5_cycles() {
+        let mut io = Sa1Io::new(false);
+        io.mr = 0x1234;
+        io.ma = 3;
+        io.mb = 4;
+        io.mcnt = 0;
+        io.do_math();
+        let mr = |io: &mut Sa1Io| io.sa1_io_read(&[], 0x2306).unwrap();
+        io.clock += 9;
+        assert_eq!(mr(&mut io), 0x34, "not done yet");
+        io.clock += 1;
+        assert_eq!(mr(&mut io), 12);
+    }
+
     #[test]
     fn math_unit() {
         let mut io = Sa1Io::new(false);
@@ -1023,7 +1051,7 @@ impl crate::state::Save for Sa1Io {
             tmc, hcnt, vcnt, h, v, latched_h, latched_v, timer_clock, pal,
             mmc, bmaps, bmap, sbwe, cbwe, bwpa, siwp, ciwp, bbf,
             dcnt, cdma, sda, dda, dtc, brf, cc1_active, cc2_row, cc2_tile, dma_done_at,
-            mcnt, ma, mb, mr, overflow, vbd, vda, vbit, clock, snes_busy, mdr);
+            mcnt, ma, mb, mr, overflow, math_done_at, mr_before, vbd, vda, vbit, clock, snes_busy, mdr);
     }
 }
 
