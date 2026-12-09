@@ -17,3 +17,4 @@ pub mod ppu;
 pub mod snes;
 pub mod spc700;
 pub mod timing;
+pub mod wav;

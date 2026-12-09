@@ -5,6 +5,8 @@
 //!     mode7 <rom.sfc> -n 1000 --trace ...printing each instruction as it runs
 //!     mode7 <rom.sfc> --frames 60 --dump out.png   run 60 frames, save the last picture
 //!                                                  (.png or .ppm)
+//!     mode7 <rom.sfc> --frames 600 --wav out.wav   ...and save the sound it made
+//!     mode7 --spc song.spc --wav out.wav [--seconds 30]   play an .spc sound snapshot
 
 use mode7::cart::Cart;
 use mode7::disasm;
@@ -12,7 +14,8 @@ use mode7::snes::Snes;
 use std::path::PathBuf;
 
 fn usage() -> ! {
-    eprintln!("usage: mode7 <rom.sfc|rom.smc> [-n INSTRUCTIONS] [--trace] [--frames N] [--dump out.png|out.ppm]");
+    eprintln!("usage: mode7 <rom.sfc|rom.smc> [-n INSTRUCTIONS] [--trace] [--frames N] [--dump out.png|out.ppm] [--wav out.wav]");
+    eprintln!("       mode7 --spc song.spc --wav out.wav [--seconds N]");
     std::process::exit(2);
 }
 
@@ -22,6 +25,9 @@ fn main() {
     let mut trace = false;
     let mut frames: u64 = 0;
     let mut dump: Option<PathBuf> = None;
+    let mut wav: Option<PathBuf> = None;
+    let mut spc: Option<PathBuf> = None;
+    let mut seconds: Option<f64> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -29,10 +35,17 @@ fn main() {
             "--trace" | "-t" => trace = true,
             "--frames" | "-f" => frames = args.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage()),
             "--dump" | "-d" => dump = Some(args.next().map(PathBuf::from).unwrap_or_else(|| usage())),
+            "--wav" => wav = Some(args.next().map(PathBuf::from).unwrap_or_else(|| usage())),
+            "--spc" => spc = Some(args.next().map(PathBuf::from).unwrap_or_else(|| usage())),
+            "--seconds" | "-s" => seconds = Some(args.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage())),
             "-h" | "--help" => usage(),
             _ if rom_path.is_none() => rom_path = Some(PathBuf::from(arg)),
             _ => usage(),
         }
+    }
+    if let Some(spc) = spc {
+        play_spc(&spc, seconds, wav);
+        return;
     }
     let Some(rom_path) = rom_path else { usage() };
 
@@ -45,7 +58,7 @@ fn main() {
     };
     print_header(&cart);
     if frames > 0 {
-        run_frames(cart, frames, dump);
+        run_frames(cart, frames, dump, wav);
         return;
     }
     if instructions == 0 { return; }
@@ -64,10 +77,11 @@ fn main() {
         cpu.pbr, cpu.pc,
         if cpu.stopped { " (stopped)" } else if cpu.waiting { " (waiting for an interrupt)" } else { "" },
     );
+    if let Some(path) = wav { save_wav(&path, &snes.take_samples()); }
 }
 
 /// Run whole frames with no window (handy for checking the picture), then save the last one.
-fn run_frames(cart: Cart, frames: u64, dump: Option<PathBuf>) {
+fn run_frames(cart: Cart, frames: u64, dump: Option<PathBuf>, wav: Option<PathBuf>) {
     let mut snes = Snes::new(cart);
     let started = std::time::Instant::now();
     for _ in 0..frames {
@@ -90,6 +104,46 @@ ran {frames} frames in {secs:.2} s ({:.1} frames per second). now at {:02X}:{:04
             }
         }
     }
+    if let Some(path) = wav { save_wav(&path, &snes.take_samples()); }
+}
+
+/// Save stereo 32 kHz sound from the DSP as a .wav file.
+fn save_wav(path: &std::path::Path, samples: &[i16]) {
+    match mode7::wav::write_wav(path, samples, 2, 32000) {
+        Ok(()) => println!("saved {:.2} s of sound to {}", samples.len() as f64 / 64000.0, path.display()),
+        Err(e) => {
+            eprintln!("couldn't save {}: {e}", path.display());
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Play an .spc file (a snapshot of the sound computer) for a while, and save what it plays.
+fn play_spc(path: &std::path::Path, seconds: Option<f64>, wav: Option<PathBuf>) {
+    let data = std::fs::read(path).unwrap_or_else(|e| {
+        eprintln!("couldn't read {}: {e}", path.display());
+        std::process::exit(1);
+    });
+    let mut apu = mode7::apu::Apu::from_spc(&data).unwrap_or_else(|e| {
+        eprintln!("{}: {e}", path.display());
+        std::process::exit(1);
+    });
+    let info = mode7::apu::spc_info(&data);
+    for (label, text) in [("song", &info.song), ("game", &info.game), ("artist", &info.artist)] {
+        if !text.is_empty() { println!("{label}:{}{text}", " ".repeat(8 - label.len())); }
+    }
+    // Play as long as asked, or as long as the file says, or 30 seconds.
+    let seconds = seconds.unwrap_or(if info.seconds > 0 { info.seconds as f64 } else { 30.0 });
+    let started = std::time::Instant::now();
+    apu.run_cycles((seconds * 1_024_000.0) as u64);
+    let samples = apu.take_samples();
+    println!(
+        "played {seconds} s in {:.2} s. SPC700 at ${:04X}{}",
+        started.elapsed().as_secs_f64(), apu.cpu.pc, if apu.cpu.halted { " (halted)" } else { "" },
+    );
+    let peak = samples.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    println!("loudest sample: {peak} of 32768");
+    if let Some(path) = wav { save_wav(&path, &samples); }
 }
 
 fn print_header(cart: &Cart) {
