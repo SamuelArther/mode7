@@ -14,8 +14,11 @@
 //! "main screen" and the "sub screen", and can then mix those two together ("color math")
 //! for see-through water, shadows, fades and so on.
 //!
-//! We draw one whole scanline at a time (`render_line`), in the middle of that line, so
-//! changes the CPU or HDMA make between lines (wavy water, sky gradients) show up.
+//! We draw the picture a few pixels at a time, following the TV beam: pixel X of a line is
+//! drawn when the beam gets to dot 22 + X (fullsnes: "drawing starts at H=22"). Before
+//! the CPU (or DMA) changes anything in the PPU, the drawing catches up to where the beam
+//! is (`draw_until`), so a change made partway across a line shows up at the right
+//! pixel, and changes made between lines (wavy water, sky gradients) land between lines.
 //!
 //! Written from the hardware docs: fullsnes (nocash), anomie's register docs and the
 //! SNESdev wiki.
@@ -92,8 +95,10 @@ pub struct Bg {
 /// One pixel of one layer, before the layers are mixed.
 #[derive(Clone, Copy, Default)]
 struct LayerPx {
-    /// 15-bit color: blue in bits 10-14, green in 5-9, red in 0-4.
-    color: u16,
+    /// Which color: a CGRAM color number 0-255, or (with DIRECT set) a 15-bit color
+    /// itself (blue in bits 10-14, green in 5-9, red in 0-4). The color is looked up in
+    /// CGRAM at the moment the pixel comes out.
+    cg: u16,
     /// 0-1 for backgrounds, 0-3 for sprites.
     prio: u8,
     /// false = see-through (color number 0).
@@ -226,7 +231,36 @@ pub struct Ppu {
     pub frame_hires: bool,
     pub frame_interlace: bool,
     pub frame_overscan: bool,
+
+    // ---- drawing a line a few pixels at a time (see `draw_until`) ----
+    /// The line being drawn right now (0 = none), how many of its 256 pixels are done,
+    /// and which framebuffer row it goes in.
+    line_y: u16,
+    line_x: u16,
+    line_row: u16,
+    /// This line's sprite pixels, looked up when the line starts (the real PPU finds and
+    /// fetches them during the line before). 0 = no sprite, otherwise bit 15 set, the
+    /// priority in bits 8-9 and the CGRAM color number in bits 0-7.
+    obj_line: Vec<u16>,
+    /// In hires, each sub screen half-pixel is mixed with the main screen pixel before it.
+    /// This is that pixel (it may have been drawn in an earlier piece of the line).
+    prev_valid: bool,
+    prev_layer: u8,
+    prev_color: u16,
+    prev_obj_math: bool,
+    prev_math_win: bool,
+    /// The CGRAM color number the PPU looked up last. While it's drawing, the CPU's CGRAM
+    /// reads and writes go here instead of to the CGRAM address (a hardware quirk).
+    cg_render: u8,
+    /// Where the TV beam is, set by the bus before every register access: the line, and
+    /// master cycles into the line. (The PPU needs it for the things that act differently
+    /// while it's drawing.)
+    pub beam_v: u16,
+    pub beam_h: u16,
 }
+
+/// `LayerPx::cg` with this bit set holds a direct color instead of a CGRAM number.
+const DIRECT: u16 = 0x8000;
 
 impl Ppu {
     pub fn new(pal: bool) -> Ppu {
@@ -300,7 +334,38 @@ impl Ppu {
             frame_hires: false,
             frame_interlace: false,
             frame_overscan: false,
+            line_y: 0,
+            line_x: 0,
+            line_row: 0,
+            obj_line: vec![0; 256],
+            prev_valid: false,
+            prev_layer: 0,
+            prev_color: 0,
+            prev_obj_math: false,
+            prev_math_win: false,
+            cg_render: 0,
+            beam_v: 0,
+            beam_h: 0,
         }
+    }
+
+    /// Is the PPU drawing pixels right now (a visible line, dots 22-273, not forced blank)?
+    /// Then it's using CGRAM itself.
+    fn drawing_pixels(&self) -> bool {
+        !self.force_blank && !self.vblank && self.beam_v >= 1 && (88..1096).contains(&self.beam_h)
+    }
+
+    /// Is the PPU busy with the sprites (any part of a line before vertical blank, not forced
+    /// blank)? Then it's using the OAM address itself.
+    fn using_oam(&self) -> bool { !self.force_blank && !self.vblank }
+
+    /// While it's using OAM, the PPU's own OAM address: during dots 0-255 it checks one
+    /// sprite every 2 dots (fullsnes: "128*2 dots"), starting from the priority sprite.
+    /// After that it's fetching the sprites it found; we leave it at the last one checked.
+    fn oam_render_addr(&self) -> usize {
+        let first = if self.oam_priority { ((self.oam_reload >> 1) & 0x7f) as usize } else { 0 };
+        let dot = (self.beam_h / 4).min(255) as usize;
+        ((first + dot / 2) & 127) * 4
     }
 
     /// $2133 bit 0: interlace (the TV draws the in-between lines on every other frame).
@@ -444,7 +509,11 @@ impl Ppu {
                 if !self.cg_high {
                     self.cg_latch = v;
                 } else {
-                    self.cgram[self.cg_addr as usize] = ((v as u16 & 0x7f) << 8) | self.cg_latch as u16;
+                    // While drawing, the PPU has CGRAM's address wires busy with the color it's
+                    // looking up, so the color lands THERE instead (SNESdev wiki: "Writing to
+                    // CGRAM during active-display will write the data to the wrong CGRAM address").
+                    let at = if self.drawing_pixels() { self.cg_render } else { self.cg_addr };
+                    self.cgram[at as usize] = ((v as u16 & 0x7f) << 8) | self.cg_latch as u16;
                     self.cg_addr = self.cg_addr.wrapping_add(1);
                 }
                 self.cg_high = !self.cg_high;
@@ -481,6 +550,14 @@ impl Ppu {
     /// Write one byte through the OAM port ($2104).
     fn oam_write(&mut self, v: u8) {
         let a = self.oam_addr;
+        if self.using_oam() {
+            // The PPU is using OAM for the sprites: the byte goes wherever the PPU is reading
+            // (fullsnes: "the OAM address is scattered during drawing period").
+            let at = self.oam_render_addr() | (a as usize & 3);
+            self.oam[at] = v;
+            self.oam_addr = (a + 1) & 0x3ff;
+            return;
+        }
         if a & 1 == 0 { self.oam_latch = v; }
         if a < 0x200 {
             // The main table only changes in whole words: the even byte waits in the latch
@@ -508,14 +585,20 @@ impl Ppu {
         let v = match reg {
             // $2134-$2136: the signed product M7A x (last byte written to M7B).
             0x34..=0x36 => {
-                let product = self.m7a as i32 * ((self.m7b >> 8) as i8) as i32;
+                let product = self.multiply_result();
                 let v = (product >> ((reg - 0x34) * 8)) as u8;
                 self.ppu1_mdr = v;
                 v
             }
             0x38 => {
                 let a = self.oam_addr;
-                let v = if a < 0x200 { self.oam[a as usize] } else { self.oam[0x200 | (a & 0x1f) as usize] };
+                let v = if self.using_oam() {
+                    self.oam[self.oam_render_addr() | (a as usize & 3)]
+                } else if a < 0x200 {
+                    self.oam[a as usize]
+                } else {
+                    self.oam[0x200 | (a & 0x1f) as usize]
+                };
                 self.oam_addr = (a + 1) & 0x3ff;
                 self.ppu1_mdr = v;
                 v
@@ -533,7 +616,8 @@ impl Ppu {
                 v
             }
             0x3b => {
-                let color = self.cgram[self.cg_addr as usize];
+                let at = if self.drawing_pixels() { self.cg_render } else { self.cg_addr };
+                let color = self.cgram[at as usize];
                 let v = if !self.cg_high {
                     color as u8
                 } else {
@@ -581,6 +665,40 @@ impl Ppu {
             _ => return None,
         };
         Some(v)
+    }
+
+    /// $2134-$2136: the multiplier. Normally M7A x (the high byte of M7B). But in Mode 7,
+    /// while the picture is being drawn, the PPU uses the same multiplier for the Mode 7
+    /// math, and the CPU sees those products instead: two per dot (fullsnes, "M7A/M7B Port
+    /// Notes"). The schedule (SCREEN.X counts from -3 at dot 0):
+    ///   -3.0: M7A x ORG.X   -2.5: M7D x ORG.Y   -2.0: M7B x ORG.Y   -1.5: M7C x ORG.X
+    ///   -1.0: M7B x line    -0.5: M7D x line
+    ///   then every pixel X: M7A x X, then M7C x X (all of them divided by 8).
+    fn multiply_result(&self) -> i32 {
+        let drawing_mode7 = self.mode == 7 && !self.force_blank && !self.vblank;
+        if !drawing_mode7 {
+            return self.m7a as i32 * ((self.m7b >> 8) as i8) as i32;
+        }
+        let dot = (self.beam_h / 4).min(339) as i32;
+        let second_half = self.beam_h % 4 >= 2;
+        let screen_x = dot - 3;
+        let (org_x, org_y) = self.mode7_origin();
+        let line = if self.bg[0].mosaic { self.mosaic_y } else { self.beam_v } as i32;
+        let line = if self.m7_vflip { line ^ 0xff } else { line };
+        let (a, b, c, d) = (self.m7a as i32, self.m7b as i32, self.m7c as i32, self.m7d as i32);
+        let product = match (screen_x, second_half) {
+            (-3, false) => a * org_x,
+            (-3, true) => d * org_y,
+            (-2, false) => b * org_y,
+            (-2, true) => c * org_x,
+            (-1, false) => b * line,
+            (-1, true) => d * line,
+            (x, half) => {
+                let x = if self.m7_hflip { (x & 0xff) ^ 0xff } else { x & 0xff };
+                if half { c * x } else { a * x }
+            }
+        };
+        product >> 3
     }
 
     /// Copy the H/V counters into $213C/$213D (from reading $2137 or from WRIO).
@@ -639,30 +757,70 @@ impl Ppu {
     // Drawing
     // =====================================================================
 
-    /// Draw scanline `y` (1 = the top visible line).
+    /// Draw scanline `y` (1 = the top visible line) all at once.
     pub fn render_line(&mut self, y: u16) {
+        self.start_line(y);
+        self.finish_line();
+    }
+
+    /// The beam reaches the start of line `y` (1 = the top visible line): get ready to draw it.
+    pub fn start_line(&mut self, y: u16) {
         // Vertical mosaic: a new block starts every `mosaic_size` lines (from the top).
         if self.mosaic_left == 0 {
             self.mosaic_y = y;
             self.mosaic_left = self.mosaic_size;
         }
         self.mosaic_left -= 1;
-
-        let interlace = self.interlace();
-        let row = if interlace { (y as usize - 1) * 2 + self.field as usize } else { y as usize - 1 };
+        let row = if self.interlace() { (y as usize - 1) * 2 + self.field as usize } else { y as usize - 1 };
         if row >= FB_HEIGHT { return; }
-        let mut line = [0u32; FB_WIDTH];
-        if !self.force_blank {
-            self.draw_line(y, &mut line);
-        }
-        self.framebuffer[row * FB_WIDTH..(row + 1) * FB_WIDTH].copy_from_slice(&line);
-        if interlace && !self.cur_interlace {
-            // Interlace was switched on partway through: fill the other field's line too.
-            self.framebuffer[(row ^ 1) * FB_WIDTH..((row ^ 1) + 1) * FB_WIDTH].copy_from_slice(&line);
+        self.line_y = y;
+        self.line_x = 0;
+        self.line_row = row as u16;
+        self.prev_valid = false;
+        // The sprites for this line were found and fetched during the line before.
+        self.obj_line.iter_mut().for_each(|p| *p = 0);
+        if !self.force_blank { self.render_obj(y); }
+    }
+
+    /// Draw the line being drawn up to (not including) pixel `x` (0-256), using the
+    /// registers and memory as they are right now.
+    pub fn draw_until(&mut self, x: u16) {
+        let x = x.min(256);
+        if self.line_y == 0 || x <= self.line_x { return; }
+        let (from, to) = (self.line_x as usize, x as usize);
+        self.line_x = x;
+        if self.force_blank {
+            let row = self.line_row as usize * FB_WIDTH;
+            self.framebuffer[row + from * 2..row + to * 2].iter_mut().for_each(|p| *p = 0);
+            self.prev_valid = false;
+        } else {
+            self.draw_pixels(from, to);
         }
     }
 
-    fn draw_line(&mut self, y: u16, out: &mut [u32; FB_WIDTH]) {
+    /// The rest of the line, all at once (the beam reached the right edge).
+    pub fn finish_line(&mut self) {
+        if self.line_y == 0 { return; }
+        self.draw_until(256);
+        let row = self.line_row as usize;
+        if self.interlace() && !self.cur_interlace {
+            // Interlace was switched on partway through: fill the other field's line too.
+            self.framebuffer.copy_within(row * FB_WIDTH..(row + 1) * FB_WIDTH, (row ^ 1) * FB_WIDTH);
+        }
+        self.line_y = 0;
+    }
+
+    /// The real color of a layer pixel: look it up in CGRAM (unless it's a direct color).
+    /// The PPU remembers which CGRAM entry it looked at (see `cg_render`).
+    fn color_of(&mut self, cg: u16) -> u16 {
+        if cg & DIRECT != 0 { return cg & 0x7fff; }
+        self.cg_render = cg as u8;
+        self.cgram[cg as usize & 0xff]
+    }
+
+    /// Draw pixels `from..to` of the current line.
+    fn draw_pixels(&mut self, from: usize, to: usize) {
+        let y = self.line_y;
         let mode = self.mode as usize;
         // True hires (modes 5 and 6) draws the BGs 512 pixels wide. Pseudo-hires ($2133
         // bit 3) shows the sub screen and main screen side by side in half-pixels.
@@ -671,27 +829,33 @@ impl Ppu {
         if hires { self.cur_hires = true; }
         let used = self.tm | self.ts;
 
-        // 1. Each layer's pixels for this line.
+        // 1. Each layer's pixels for this piece of the line.
         let mut bgs = [[LayerPx::default(); FB_WIDTH]; 4];
         if mode == 7 {
             let (bg1, rest) = bgs.split_at_mut(1);
-            self.render_mode7(y, &mut bg1[0], &mut rest[0], used);
+            self.render_mode7(y, &mut bg1[0], &mut rest[0], used, from, to);
         } else {
             for i in 0..4 {
                 let bpp = BG_BPP[mode][i];
                 if bpp != 0 && used & (1 << i) != 0 {
-                    self.render_bg(i, bpp, y, hires_bg, &mut bgs[i]);
+                    self.render_bg(i, bpp, y, hires_bg, &mut bgs[i], from, to);
                 }
             }
         }
         let mut objs = [LayerPx::default(); 256];
-        self.render_obj(y, &mut objs);
+        for x in from..to {
+            let o = self.obj_line[x];
+            if o != 0 {
+                let index = o & 0xff;
+                objs[x] = LayerPx { cg: index, prio: ((o >> 8) & 3) as u8, opaque: true, math: index >= 192 };
+            }
+        }
 
         // 2. Mix them, pixel by pixel.
         let order = if mode == 1 && self.bg3_priority { ORDER_MODE1_BG3_TOP } else { ORDER[mode] };
         let fixed = self.fixed[0] as u16 | (self.fixed[1] as u16) << 5 | (self.fixed[2] as u16) << 10;
-        let mut prev_main = None;
-        for x in 0..256 {
+        let row = self.line_row as usize * FB_WIDTH;
+        for x in from..to {
             let win = self.windows_at(x as u8);
             let main_on = self.tm & !(self.tmw & win);
             let sub_on = self.ts & !(self.tsw & win);
@@ -699,39 +863,39 @@ impl Ppu {
             let (mi, si) = if hires_bg { (x * 2 + 1, x * 2) } else { (x, x) };
             let main = Self::pick(order, main_on, &bgs, &objs, mi, x);
             let sub = Self::pick(order, sub_on, &bgs, &objs, si, x);
-            let main_color = if main.0 == BACKDROP { self.cgram[0] } else { main.1 };
+            let sub_color = if sub.0 == BACKDROP { self.color_of(0) } else { self.color_of(sub.1) };
+            let main_color = if main.0 == BACKDROP { self.color_of(0) } else { self.color_of(main.1) };
             let math_win = win & 0x20 != 0;
-            let color = self.color_math(main.0, main_color, main.2, sub, math_win, fixed);
+            let color = self.color_math(main.0, main_color, main.2, (sub.0, sub_color), math_win, fixed);
             let px = self.to_rgb(color);
             if hires {
-                // The sub screen's half-pixel uses color 0 as its backdrop in hires.
-                let sub_color = if sub.0 == BACKDROP { self.cgram[0] } else { sub.1 };
-                // The sub half-pixel gets color math too, but mixed with the main screen
-                // pixel just before it (it's half a pixel behind). Worked out from
-                // PeterLemon's pseudo-hires test screenshots. The very first one is left alone.
-                let mixed = match prev_main {
-                    Some((pl, pc, pm, pw)) if self.math_applies(pl, pm, pw) => {
-                        self.color_math(pl, pc, pm, (0, sub_color, false), pw, fixed)
-                    }
-                    _ => sub_color,
+                // The sub screen's half-pixel uses color 0 as its backdrop in hires. It gets
+                // color math too, but mixed with the main screen pixel just before it (it's
+                // half a pixel behind). Worked out from PeterLemon's pseudo-hires test
+                // screenshots. The very first one is left alone.
+                let mixed = if self.prev_valid && self.math_applies(self.prev_layer, self.prev_obj_math, self.prev_math_win) {
+                    self.color_math(self.prev_layer, self.prev_color, self.prev_obj_math, (0, sub_color), self.prev_math_win, fixed)
+                } else {
+                    sub_color
                 };
-                out[x * 2] = self.to_rgb(mixed);
-                out[x * 2 + 1] = px;
-                prev_main = Some((main.0, main_color, main.2, math_win));
+                self.framebuffer[row + x * 2] = self.to_rgb(mixed);
+                self.framebuffer[row + x * 2 + 1] = px;
+                (self.prev_valid, self.prev_layer, self.prev_color, self.prev_obj_math, self.prev_math_win) =
+                    (true, main.0, main_color, main.2, math_win);
             } else {
-                out[x * 2] = px;
-                out[x * 2 + 1] = px;
+                self.framebuffer[row + x * 2] = px;
+                self.framebuffer[row + x * 2 + 1] = px;
             }
         }
     }
 
-    /// Find the front-most visible pixel on one screen. Returns (layer, color, sprite-math-ok).
+    /// Find the front-most visible pixel on one screen. Returns (layer, color number, sprite-math-ok).
     fn pick(order: &[(u8, u8)], enabled: u8, bgs: &[[LayerPx; FB_WIDTH]; 4], objs: &[LayerPx; 256], bx: usize, ox: usize) -> (u8, u16, bool) {
         for &(layer, prio) in order {
             if enabled & (1 << layer) == 0 { continue; }
             let p = if layer == OBJ { objs[ox] } else { bgs[layer as usize][bx] };
             if p.opaque && p.prio == prio {
-                return (layer, p.color, p.math);
+                return (layer, p.cg, p.math);
             }
         }
         (BACKDROP, 0, false)
@@ -783,7 +947,7 @@ impl Ppu {
     }
 
     /// Color math: mix the main screen pixel with the sub screen pixel (or fixed color).
-    fn color_math(&self, layer: u8, main: u16, obj_math: bool, sub: (u8, u16, bool), math_win: bool, fixed: u16) -> u16 {
+    fn color_math(&self, layer: u8, main: u16, obj_math: bool, sub: (u8, u16), math_win: bool, fixed: u16) -> u16 {
         // $2130 bits 6-7: make the main screen black (never / outside window / inside / always).
         let black = match self.cgwsel >> 6 {
             0 => false,
@@ -850,10 +1014,11 @@ impl Ppu {
     }
 
     /// Draw one background (modes 0-6) for line y.
-    fn render_bg(&self, i: usize, bpp: u8, y: u16, hires_bg: bool, out: &mut [LayerPx; FB_WIDTH]) {
+    fn render_bg(&self, i: usize, bpp: u8, y: u16, hires_bg: bool, out: &mut [LayerPx; FB_WIDTH], from: usize, to: usize) {
         let b = self.bg[i];
         let mode = self.mode;
-        let width = if hires_bg { 512 } else { 256 };
+        // (hires BGs have two half-pixels per pixel)
+        let per = if hires_bg { 2 } else { 1 };
         // In modes 5/6 every tile is 16 pixels wide (the "8x8" setting means 16x8).
         let tw = if hires_bg || b.big_tiles { 16 } else { 8 };
         let th = if b.big_tiles { 16 } else { 8 };
@@ -870,7 +1035,7 @@ impl Ppu {
         // Offset-per-tile modes: BG3's map holds new scroll values for each column of BG1/BG2.
         let opt = matches!(mode, 2 | 4 | 6) && i < 2;
 
-        for x in 0..width {
+        for x in from * per..to * per {
             let sx = x - x % block;
             let (mut hofs, mut vofs) = (b.hofs as usize & 0x3ff, b.vofs as usize);
             if opt {
@@ -897,13 +1062,13 @@ impl Ppu {
             }
             if index == 0 { continue; } // color 0 is see-through
             let pal = ((entry >> 10) & 7) as usize;
-            let color = match bpp {
-                2 => self.cgram[palette_base + pal * 4 + index as usize],
-                4 => self.cgram[pal * 16 + index as usize],
-                _ if direct => Self::direct_color(index, pal as u8),
-                _ => self.cgram[index as usize],
+            let cg = match bpp {
+                2 => (palette_base + pal * 4 + index as usize) as u16,
+                4 => (pal * 16 + index as usize) as u16,
+                _ if direct => DIRECT | Self::direct_color(index, pal as u8),
+                _ => index as u16,
             };
-            out[x] = LayerPx { color, prio: ((entry >> 13) & 1) as u8, opaque: true, math: false };
+            out[x] = LayerPx { cg, prio: ((entry >> 13) & 1) as u8, opaque: true, math: false };
         }
     }
 
@@ -932,7 +1097,7 @@ impl Ppu {
 
     /// Mode 7: one big 1024x1024 picture that can be turned, stretched and squashed.
     /// BG1 is the picture; BG2 ("EXTBG") is the same picture using bit 7 as a priority bit.
-    fn render_mode7(&self, y: u16, bg1: &mut [LayerPx; FB_WIDTH], bg2: &mut [LayerPx; FB_WIDTH], used: u8) {
+    fn render_mode7(&self, y: u16, bg1: &mut [LayerPx; FB_WIDTH], bg2: &mut [LayerPx; FB_WIDTH], used: u8, from: usize, to: usize) {
         let direct = self.cgwsel & 1 != 0;
         let extbg = self.setini & 0x40 != 0;
         for (layer, out) in [(0usize, bg1), (1usize, bg2)] {
@@ -941,21 +1106,18 @@ impl Ppu {
             let line = if mosaic { self.mosaic_y } else { y };
             let block = if mosaic { self.mosaic_size as usize } else { 1 };
             let (left, step_x, step_y) = self.mode7_line_start(line);
-            let mut last = None;
-            for x in 0..256 {
-                // Horizontal mosaic: only work out the first pixel of each block.
-                if x % block == 0 {
-                    let pos = (left.0 + step_x * x as i32, left.1 + step_y * x as i32);
-                    last = self.mode7_pixel(pos.0 >> 8, pos.1 >> 8);
-                }
-                let Some(p) = last else { continue };
+            for x in from..to {
+                // Horizontal mosaic: every pixel of a block shows the block's first pixel.
+                let bx = (x - x % block) as i32;
+                let pos = (left.0 + step_x * bx, left.1 + step_y * bx);
+                let Some(p) = self.mode7_pixel(pos.0 >> 8, pos.1 >> 8) else { continue };
                 if layer == 0 {
                     if p == 0 { continue; }
-                    let color = if direct { Self::direct_color(p, 0) } else { self.cgram[p as usize] };
-                    out[x] = LayerPx { color, prio: 0, opaque: true, math: false };
+                    let cg = if direct { DIRECT | Self::direct_color(p, 0) } else { p as u16 };
+                    out[x] = LayerPx { cg, prio: 0, opaque: true, math: false };
                 } else {
                     if p & 0x7f == 0 { continue; }
-                    out[x] = LayerPx { color: self.cgram[(p & 0x7f) as usize], prio: p >> 7, opaque: true, math: false };
+                    out[x] = LayerPx { cg: (p & 0x7f) as u16, prio: p >> 7, opaque: true, math: false };
                 }
             }
         }
@@ -966,14 +1128,7 @@ impl Ppu {
     /// the hardware uses (it drops the low 6 bits of some of the products).
     fn mode7_line_start(&self, line: u16) -> ((i32, i32), i32, i32) {
         let (a, b, c, d) = (self.m7a as i32, self.m7b as i32, self.m7c as i32, self.m7d as i32);
-        let clip = |v: i32| -> i32 {
-            // The scroll-minus-center value is squeezed into 10 bits plus a sign.
-            let mut o = v & !0x1c00;
-            if v < 0 { o |= 0x1c00; }
-            o
-        };
-        let ox = clip(self.m7hofs as i32 - self.m7x as i32);
-        let oy = clip(self.m7vofs as i32 - self.m7y as i32);
+        let (ox, oy) = self.mode7_origin();
         let sy = if self.m7_vflip { (line as i32) ^ 0xff } else { line as i32 };
         let sx0 = if self.m7_hflip { 0xff } else { 0 };
         let mut vx = ((a * ox) & !0x3f) + ((b * oy) & !0x3f) + ((b * sy) & !0x3f) + ((self.m7x as i32) << 8);
@@ -982,6 +1137,16 @@ impl Ppu {
         vy += c * sx0;
         let (step_x, step_y) = if self.m7_hflip { (-a, -c) } else { (a, c) };
         ((vx, vy), step_x, step_y)
+    }
+
+    /// ORG.X and ORG.Y (fullsnes): scroll minus center, squeezed into 10 bits plus a sign.
+    fn mode7_origin(&self) -> (i32, i32) {
+        let clip = |v: i32| -> i32 {
+            let mut o = v & !0x1c00;
+            if v < 0 { o |= 0x1c00; }
+            o
+        };
+        (clip(self.m7hofs as i32 - self.m7x as i32), clip(self.m7vofs as i32 - self.m7y as i32))
     }
 
     /// The 8-bit Mode 7 pixel at map position (px, py). None = see-through (outside the map).
@@ -1003,7 +1168,7 @@ impl Ppu {
 
     /// Sprites for line y. Like the real chip: find up to 32 sprites on the line, then
     /// fetch up to 34 8-pixel slices of them; anything more is dropped and a flag is set.
-    fn render_obj(&mut self, y: u16, out: &mut [LayerPx; 256]) {
+    fn render_obj(&mut self, y: u16) {
         let sizes = OBJ_SIZES[self.obj_size as usize];
         // Sprites are looked up one line early, so they appear one line lower than BGs.
         let line = (y as i32 - 1) & 0xff;
@@ -1043,7 +1208,16 @@ impl Ppu {
             let pal = (attr >> 1) & 7;
             let mut row = (line - sy) & 0xff;
             if obj_interlace { row = row * 2 + self.field as i32; }
-            if yflip { row = h - 1 - row; }
+            if yflip {
+                if w == h {
+                    row = h - 1 - row;
+                } else {
+                    // The odd flip of the tall sprite sizes (16x32, 32x64): the PPU flips
+                    // them as if they were square, so the top and bottom halves are each
+                    // flipped upside down but stay where they are.
+                    row = (row & !(w - 1)) | (w - 1 - (row & (w - 1)));
+                }
+            }
             let tiles_wide = w / 8;
             for c in 0..tiles_wide {
                 let chunk_x = x + c * 8;
@@ -1068,12 +1242,7 @@ impl Ppu {
                     let bit = if xflip { p } else { 7 - p } as u16;
                     let index = ((p01 >> bit) & 1) | ((p01 >> (bit + 7)) & 2) | (((p23 >> bit) & 1) << 2) | (((p23 >> (bit + 7)) & 2) << 2);
                     if index == 0 { continue; }
-                    out[sx as usize] = LayerPx {
-                        color: self.cgram[128 + pal as usize * 16 + index as usize],
-                        prio,
-                        opaque: true,
-                        math: pal >= 4,
-                    };
+                    self.obj_line[sx as usize] = 0x8000 | (prio as u16) << 8 | (128 + pal as u16 * 16 + index);
                 }
             }
         }
@@ -1211,10 +1380,10 @@ mod tests {
         p.cgadsub = 0x40 | 0x20; // add, half, on the backdrop
         p.cgwsel = 0;
         let fixed = 31;
-        let c = p.color_math(BACKDROP, 0x001f, false, (BACKDROP, 0, false), false, fixed);
+        let c = p.color_math(BACKDROP, 0x001f, false, (BACKDROP, 0), false, fixed);
         assert_eq!(c, 31, "(31 + 31) / 2 = 31 red");
         p.cgadsub = 0x80 | 0x20; // subtract
-        assert_eq!(p.color_math(BACKDROP, 10, false, (BACKDROP, 0, false), false, 20), 0, "clamps at 0");
+        assert_eq!(p.color_math(BACKDROP, 10, false, (BACKDROP, 0), false, 20), 0, "clamps at 0");
     }
 
     /// Put sprite n at (x, y), tile 0, size small/large, priority 3, palette 0.
@@ -1242,13 +1411,13 @@ mod tests {
     fn sprites_33_on_a_line_sets_range_over() {
         let mut p = sprite_ppu();
         for n in 0..33 { set_sprite(&mut p, n, (n * 7) as i32, 10, false); }
-        let mut objs = [LayerPx::default(); 256];
-        p.render_obj(11, &mut objs); // line 11 shows sprite row 0 of Y=10
+        p.render_obj(11); // line 11 shows sprite row 0 of Y=10
         assert!(p.range_over);
         assert!(!p.time_over, "33 sprites found, but only 32 x 1 tile fetched");
         // Sprite 32 (the 33rd) was dropped: its last pixel (x = 32*7+7 = 231) is empty.
-        assert!(!objs[231].opaque);
-        assert!(objs[0].opaque);
+        let objs = &p.obj_line;
+        assert_eq!(objs[231], 0);
+        assert_ne!(objs[0], 0);
     }
 
     #[test]
@@ -1257,13 +1426,13 @@ mod tests {
         p.write(0x01, 0x00); // 8x8 and 16x16
         // 18 large (16 wide = 2 slices) sprites = 36 slices.
         for n in 0..18 { set_sprite(&mut p, n, (n * 14) as i32, 50, true); }
-        let mut objs = [LayerPx::default(); 256];
-        p.render_obj(51, &mut objs);
+        p.render_obj(51);
+        let objs = &p.obj_line;
         assert!(p.time_over);
         assert!(!p.range_over);
         // Slices are fetched from the last sprite backwards, so sprite 0 lost both slices.
-        assert!(!objs[0].opaque && !objs[13].opaque, "sprite 0 is dropped");
-        assert!(objs[14 * 17].opaque, "the last sprite is drawn");
+        assert!(objs[0] == 0 && objs[13] == 0, "sprite 0 is dropped");
+        assert_ne!(objs[14 * 17], 0, "the last sprite is drawn");
     }
 
     #[test]
@@ -1271,8 +1440,7 @@ mod tests {
         let mut p = sprite_ppu();
         set_sprite(&mut p, 0, -256, 10, false);
         for n in 1..33 { set_sprite(&mut p, n, 100, 10, false); }
-        let mut objs = [LayerPx::default(); 256];
-        p.render_obj(11, &mut objs);
+        p.render_obj(11);
         assert!(p.range_over);
     }
 
@@ -1283,15 +1451,87 @@ mod tests {
         set_sprite(&mut p, 0, 20, 10, false);
         set_sprite(&mut p, 1, 20, 10, false);
         p.oam[1 * 4 + 3] = 0x32; // sprite 1 uses palette 1
-        let mut objs = [LayerPx::default(); 256];
-        p.render_obj(11, &mut objs);
-        assert_eq!(objs[20].color, 0x7fff, "sprite 0 is in front");
+        p.render_obj(11);
+        let objs = &p.obj_line;
+        assert_eq!(objs[20] & 0xff, 129, "sprite 0 (palette 0) is in front");
         // Priority rotation: start from sprite 1 ($2102 = 2 words, $2103 bit 7 = on).
         p.write(0x02, 0x02);
         p.write(0x03, 0x80);
-        let mut objs = [LayerPx::default(); 256];
-        p.render_obj(11, &mut objs);
-        assert_eq!(objs[20].color, 0x001f, "now sprite 1 is first, so it's in front");
+        p.render_obj(11);
+        let objs = &p.obj_line;
+        assert_eq!(objs[20] & 0xff, 128 + 16 + 1, "now sprite 1 (palette 1) is first, so it's in front");
+    }
+
+    /// The tall sprite sizes flip as if they were square: each half flips on its own.
+    #[test]
+    fn tall_sprites_flip_each_half() {
+        let mut p = sprite_ppu();
+        p.write(0x01, 0xc0); // size 6: 16x32 small sprites
+        for n in 1..128 { set_sprite(&mut p, n, 0, 200, false); } // (32 tall: park them further down)
+        // Tile $10 (top half) is color 1, tile $20 (bottom half) is color 2.
+        // (Flipped as a square, row 0 shows tile row 1 and row 31 shows tile row 2.)
+        for row in 0..8 { p.vram[0x10 * 16 + row] = 0x00ff; p.vram[0x20 * 16 + row] = 0xff00; }
+        set_sprite(&mut p, 0, 0, 10, false);
+        p.oam[3] = 0x30 | 0x80; // flipped upside down
+        p.render_obj(11); // the sprite's row 0
+        assert_eq!(p.obj_line[0] & 0xff, 129, "the top half stays on top (a square flip would show the bottom)");
+        p.render_obj(11 + 31); // its last row
+        assert_eq!(p.obj_line[0] & 0xff, 130, "and the bottom half stays at the bottom");
+    }
+
+    /// While drawing, CGRAM writes go to the color the PPU is using, not the CGRAM address.
+    #[test]
+    fn cgram_writes_while_drawing_go_to_the_color_in_use() {
+        let mut p = ppu();
+        p.write(0x00, 0x0f);
+        p.cg_render = 7;
+        p.beam_v = 100;
+        p.beam_h = 400;
+        p.write(0x21, 0x20);
+        p.write(0x22, 0x34);
+        p.write(0x22, 0x12);
+        assert_eq!(p.cgram[7], 0x1234);
+        assert_eq!(p.cgram[0x20], 0);
+        // In hblank it goes where it should.
+        p.beam_h = 1200;
+        p.write(0x22, 0x78);
+        p.write(0x22, 0x56);
+        assert_eq!(p.cgram[0x21], 0x5678);
+    }
+
+    /// While drawing, OAM writes land on the sprite the PPU is checking right now.
+    #[test]
+    fn oam_writes_while_drawing_go_where_the_ppu_reads() {
+        let mut p = ppu();
+        p.write(0x00, 0x0f);
+        p.write(0x02, 0x00);
+        p.beam_v = 100;
+        p.beam_h = 40 * 4; // dot 40: sprite 20
+        p.write(0x04, 0xab);
+        assert_eq!(p.oam[0], 0);
+        assert_eq!(p.oam[20 * 4], 0xab);
+    }
+
+    /// In Mode 7 the multiplier shows the PPU's own products while it draws.
+    #[test]
+    fn mode7_multiplier_while_drawing() {
+        let mut p = ppu();
+        p.write(0x00, 0x0f);
+        p.write(0x05, 0x07);
+        p.write(0x1b, 0x00); p.write(0x1b, 0x01); // M7A = $0100
+        p.write(0x1c, 0x00); p.write(0x1c, 0x02); // M7B = $0200
+        p.write(0x1d, 0x00); p.write(0x1d, 0x03); // M7C = $0300
+        p.vblank = true;
+        let mpy = |p: &mut Ppu| p.read(0x34).unwrap() as i32 | (p.read(0x35).unwrap() as i32) << 8 | (p.read(0x36).unwrap() as i32) << 16;
+        assert_eq!(mpy(&mut p), 0x100 * 2, "in vblank: M7A x M7B high byte");
+        p.vblank = false;
+        p.beam_v = 10;
+        p.beam_h = (3 + 40) * 4; // dot 43 = SCREEN.X 40, first half: M7A x 40 / 8
+        assert_eq!(mpy(&mut p), 0x100 * 40 / 8);
+        p.beam_h = (3 + 40) * 4 + 2; // second half: M7C x 40 / 8
+        assert_eq!(mpy(&mut p), 0x300 * 40 / 8);
+        p.beam_h = 2 * 4; // dot 2 (SCREEN.X -1.0): M7B x line 10 / 8
+        assert_eq!(mpy(&mut p), 0x200 * 10 / 8);
     }
 
     #[test]
@@ -1366,7 +1606,9 @@ impl crate::state::Save for Ppu {
             cg_addr, cg_high, cg_latch, win_sel, win_logic, wh, tm, ts, tmw, tsw, cgwsel, cgadsub, fixed,
             setini, ppu1_mdr, ppu2_mdr, h_latch, v_latch, h_flip, v_flip, counters_latched,
             time_over, range_over, field, pal, vblank, mosaic_y, mosaic_left,
-            cur_hires, cur_interlace, cur_overscan, frame_hires, frame_interlace, frame_overscan);
+            cur_hires, cur_interlace, cur_overscan, frame_hires, frame_interlace, frame_overscan,
+            line_y, line_x, line_row, obj_line, prev_valid, prev_layer, prev_color, prev_obj_math, prev_math_win,
+            cg_render);
         s.subs("bg", &mut self.bg);
         // The finished picture (so loading shows it right away, and so an interlaced
         // picture's other half is there). Rewind leaves it out to save memory.

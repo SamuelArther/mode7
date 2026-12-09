@@ -204,7 +204,7 @@ impl Bus {
         match reg {
             // $2137: reading it latches the H/V counters (the value itself is open bus).
             0x37 => { self.latch_counters(); None }
-            0x00..=0x3f => self.ppu.read(reg),
+            0x00..=0x3f => { self.ppu_catch_up(); self.ppu.read(reg) }
             0x40..=0x7f => {
                 // The sound ports. Catch the sound computer up to "now" first.
                 self.apu.run_until(self.master_clock);
@@ -223,7 +223,7 @@ impl Bus {
     pub(crate) fn b_bus_write(&mut self, reg: u8, value: u8) {
         if self.log_b_bus { self.b_bus_log.push((reg, value)); }
         match reg {
-            0x00..=0x3f => self.ppu.write(reg, value),
+            0x00..=0x3f => { self.ppu_catch_up(); self.ppu.write(reg, value) }
             0x40..=0x7f => {
                 self.apu.run_until(self.master_clock);
                 self.apu.write_port(reg as usize & 3, value);

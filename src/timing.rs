@@ -19,10 +19,11 @@
 //! |   10 | V-IRQ (at line VTIME)                                            |
 //! |   24 | line 0: HDMA goes back to the top of its tables                  |
 //! |   40 | first vblank line: the OAM address is reloaded                   |
+//! |   88 | the PPU starts drawing this line (lines 1-224/239), pixel X at    |
+//! |      | dot 22 + X; it catches up whenever the CPU touches the PPU       |
 //! |  130 | first vblank line: the automatic joypad read starts              |
-//! |  512 | we draw this line (lines 1-224/239)                              |
 //! |  538 | DRAM refresh: everything pauses for 40 cycles                    |
-//! | 1104 | HDMA copies its bytes for the next line (lines 0-224/239)        |
+//! | 1104 | the line is finished; then HDMA copies its bytes for the next line |
 //! | 1096 | H-blank starts ($4212 bit 6), until h = 4 on the next line       |
 //! | HTIME*4+14 | H-IRQ (dot HTIME + 3.5)                                    |
 
@@ -34,7 +35,7 @@ const V_IRQ_AT: u16 = 10;
 const HDMA_INIT_AT: u16 = 24;
 const OAM_RELOAD_AT: u16 = 40;
 const JOYPAD_AT: u16 = 130;
-const RENDER_AT: u16 = 512;
+const DRAW_START_AT: u16 = 88;
 const REFRESH_AT: u16 = 538;
 const HDMA_AT: u16 = 1104;
 const HBLANK_START: u16 = 1096;
@@ -137,7 +138,7 @@ impl Bus {
     fn next_event(&self) -> u16 {
         let h = self.timing.h;
         let mut next = self.line_length();
-        for p in [NMI_AT, V_IRQ_AT, HDMA_INIT_AT, OAM_RELOAD_AT, JOYPAD_AT, RENDER_AT, REFRESH_AT, HDMA_AT] {
+        for p in [NMI_AT, V_IRQ_AT, HDMA_INIT_AT, OAM_RELOAD_AT, DRAW_START_AT, JOYPAD_AT, REFRESH_AT, HDMA_AT] {
             if p > h && p < next { next = p; }
         }
         if let Some(p) = self.irq_position() {
@@ -184,10 +185,15 @@ impl Bus {
                 self.joy.start_auto_read(self.master_clock);
             }
             HDMA_INIT_AT if v == 0 => self.hdma_init(),
-            RENDER_AT if v >= 1 && !self.in_vblank => self.ppu.render_line(v),
+            DRAW_START_AT if v >= 1 && !self.in_vblank => self.ppu.start_line(v),
             // The refresh and HDMA both make time pass, so they go last.
             REFRESH_AT => self.add_clock(REFRESH_CYCLES),
-            HDMA_AT if !self.in_vblank => self.hdma_line(),
+            HDMA_AT if !self.in_vblank => {
+                // The beam has passed the last pixel: finish the line before HDMA
+                // changes things for the next one.
+                self.ppu.finish_line();
+                self.hdma_line();
+            }
             _ => {}
         }
     }
@@ -214,6 +220,17 @@ impl Bus {
             self.timing.frame_ready = true;
             self.ppu.end_frame();
         }
+    }
+
+    /// Bring the PPU up to date with the beam, just before the CPU (or DMA) touches it:
+    /// draw the pixels the beam has passed, and tell the PPU where the beam is.
+    pub(crate) fn ppu_catch_up(&mut self) {
+        let h = self.timing.h;
+        if h >= DRAW_START_AT && h < HDMA_AT {
+            self.ppu.draw_until((h - DRAW_START_AT) / 4);
+        }
+        self.ppu.beam_v = self.timing.v;
+        self.ppu.beam_h = h;
     }
 
     /// The NMI wire is "NMI flag AND NMI enabled". When it switches on, the CPU gets an NMI.
@@ -306,6 +323,26 @@ mod tests {
         bus.vtime = 5;
         while !bus.irq_flag { bus.add_clock(1); }
         assert_eq!((bus.timing.v, bus.timing.h), (5, 10));
+    }
+
+    /// Change the backdrop color while the beam is at pixel 100 of line 50: the pixels
+    /// before it keep the old color and the ones from 100 on get the new one.
+    #[test]
+    fn color_change_partway_across_a_line_lands_at_the_right_pixel() {
+        let mut bus = new_bus();
+        bus.ppu.write(0x00, 0x0f); // screen on, full brightness
+        bus.ppu.cgram[0] = 0x001f; // red
+        bus.timing.v = 50;
+        bus.timing.h = 0;
+        bus.add_clock(88 + 100 * 4); // the beam is at dot 122 = pixel 100
+        bus.b_bus_write(0x21, 0); // CGRAM address 0...
+        bus.b_bus_write(0x22, 0x00); // ...blue
+        bus.b_bus_write(0x22, 0x7c);
+        bus.add_clock(1364); // to the next line
+        let row = &bus.ppu.framebuffer[49 * crate::ppu::FB_WIDTH..];
+        assert_eq!(row[99 * 2], 0xff0000, "pixel 99 was drawn before the change");
+        assert_eq!(row[100 * 2], 0x0000ff, "pixel 100 is the new color");
+        assert_eq!(row[255 * 2], 0x0000ff);
     }
 
     #[test]
