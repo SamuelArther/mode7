@@ -23,7 +23,12 @@ A from-scratch Super Nintendo emulator by Samuel. Part of the same family as
 
 ```
 mode7 play game.sfc
+mode7                          # no game named: pick one from a list of your games
+mode7 romdir D:\Games\SNES      # where that list comes from (just `mode7 romdir` shows it)
 ```
+
+The games folder starts out as `~/Games/SNES` and is kept in `~/.mode7/config.json`. In the list, type a
+game's number to play it, or part of its name to search.
 
 | Keyboard | Xbox controller | SNES |
 | --- | --- | --- |
@@ -49,9 +54,11 @@ one per game) and **F9** jumps back to it. A state has everything in it: both CP
 chip, the sound chip, and the cartridge's extra chip. The promise: a save state made by any Mode7
 version keeps loading in every later version.
 
+Hold **R** to rewind (up to 10 seconds back) and **Tab** to fast-forward (4 times as fast, no sound).
+
 Testing without a window: `mode7 play game.sfc --hidden --frames 600 --dump 300,600 --wav out.wav --stats`,
 and `MODE7_PAD=start@400,b@460` presses buttons on those frames. `MODE7_KEYS=f5@500,f9@900` presses
-Mode7's own keys the same way.
+Mode7's own keys the same way (`tab@300-400` holds Tab for those frames).
 
 ## Cartridge chips
 

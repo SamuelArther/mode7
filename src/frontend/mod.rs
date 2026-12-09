@@ -19,6 +19,8 @@
 
 #[cfg(windows)]
 mod win32;
+mod picker;
+pub use picker::romdir_command;
 
 use mode7::cart::Cart;
 use mode7::joypad as snes_pad;
@@ -280,7 +282,8 @@ impl PadScript {
 
 /// Pretend presses of the emulator's own keys, for testing without a person:
 /// MODE7_KEYS="f5@100,f9@200,tab@300-400" presses F5 on frame 100, F9 on frame 200, and
-/// holds Tab from frame 300 to 400. The frame numbers count frames the game has run.
+/// holds Tab from frame 300 to 400. The frame numbers count frames the game has run (and
+/// rewind steps, so "r@500-550" rewinds 50 steps and then lets go).
 struct KeyScript {
     /// (key, first frame, last frame)
     presses: Vec<(Key, u64, u64)>,
@@ -325,7 +328,6 @@ impl KeyScript {
     }
 
     /// Is this key held on frame `n`?
-    #[allow(dead_code)] // (Tab and rewind use it; they come next)
     fn held(&self, key: Key, n: u64) -> bool {
         self.presses.iter().any(|&(k, first, last)| k == key && (first..=last).contains(&n))
     }
@@ -626,6 +628,13 @@ impl Options {
     }
 }
 
+/// Rewind keeps a save state every this many frames...
+const REWIND_EVERY: u64 = 4;
+/// ...and this many of them (10 seconds of an NTSC game).
+const REWIND_KEEP: usize = 150;
+/// Holding Tab runs this many frames for each one.
+const FAST_FORWARD: u64 = 4;
+
 const USAGE: &str = "usage: mode7 play <rom.sfc> [--hidden] [--frames N] [--dump N,N,...] [--dump-dir DIR] [--wav FILE] [--stats] [--uncapped] [--mute] [--aspect 4:3|native]";
 
 // ======================================================================================
@@ -637,11 +646,8 @@ pub fn play(args: &[String]) {
         Ok(o) => o,
         Err(e) => { eprintln!("{e}\n{USAGE}"); std::process::exit(2); }
     };
-    let Some(rom) = o.rom.clone() else {
-        // (a game picker will go here one day)
-        eprintln!("which game? Give mode7 play a ROM file, like:\n  mode7 play \"Super Mario World (USA).sfc\"\n{USAGE}");
-        std::process::exit(2);
-    };
+    // No game named: show the menu of games in the games folder.
+    let Some(rom) = o.rom.clone().or_else(picker::pick_game) else { std::process::exit(2) };
     let mut cart = match Cart::load(&rom) {
         Ok(c) => c,
         Err(e) => { eprintln!("{e}"); std::process::exit(1); }
@@ -726,11 +732,15 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, mut scripts: 
     let mut title_frames = 0u64;
     let (mut busy, mut worst) = (Duration::ZERO, Duration::ZERO); // time spent emulating (for --stats)
     let mut busy_total = Duration::ZERO;
+    // Rewind: a save state every REWIND_EVERY frames, the newest at the back.
+    let mut rewind: std::collections::VecDeque<Vec<u8>> = std::collections::VecDeque::new();
+    // MODE7_KEYS counts frames run plus rewind steps (so a scripted R gets let go).
+    let mut rewound = 0u64;
 
     'main: loop {
         events.clear();
         p.poll(&mut events);
-        if let Some(k) = &mut scripts.keys { k.due(emulated + 1, &mut events); }
+        if let Some(k) = &mut scripts.keys { k.due(emulated + rewound + 1, &mut events); }
         for e in &events {
             match *e {
                 Event::Quit | Event::KeyDown { key: Key::Escape, .. } => break 'main,
@@ -755,9 +765,18 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, mut scripts: 
             }
         }
 
+        // R = rewind, Tab = fast-forward (while held)
+        let focused = p.focused();
+        let holding = |k: Key, p: &dyn Platform| (focused && p.key_held(k)) || scripts.keys.as_ref().is_some_and(|s| s.held(k, emulated + rewound + 1));
+        let rewinding = holding(Key::Char('R'), p);
+        let fast = !rewinding && holding(Key::Tab, p);
+
         // how many frames to run this time around
         let locked = !o.uncapped && (refresh - frame_secs).abs() < 0.0004;
-        let due = if o.uncapped { 1 } else if locked {
+        let due = if rewinding {
+            clock_start = Instant::now(); by_clock = 0;
+            0
+        } else if o.uncapped { 1 } else if locked {
             clock_start = Instant::now(); by_clock = 0;
             1
         } else {
@@ -767,6 +786,7 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, mut scripts: 
             by_clock += n;
             n
         };
+        let due = if fast { due.max(1) * FAST_FORWARD } else { due };
 
         for _ in 0..due {
             let mut held = read_input(p, &mut pads);
@@ -788,7 +808,8 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, mut scripts: 
             let samples = snes.take_samples();
             made_samples += samples.len() / 2;
             if o.wav.is_some() { wav.extend_from_slice(&samples); }
-            if let (Some(a), Some(q)) = (&mut audio, p.audio_queued()) {
+            if fast { // (no sound while fast-forwarding: it would pile up)
+            } else if let (Some(a), Some(q)) = (&mut audio, p.audio_queued()) {
                 let r = a.ratio(q);
                 let out = a.resample(&samples, r);
                 if o.mute { p.audio_write(&vec![0; out.len()]); } else { p.audio_write(out); }
@@ -803,6 +824,22 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, mut scripts: 
                 }
             }
             if o.frames.is_some_and(|n| emulated >= n) { break 'main; }
+            if emulated % REWIND_EVERY == 0 {
+                rewind.push_back(snes.save_state());
+                if rewind.len() > REWIND_KEEP { rewind.pop_front(); }
+            }
+        }
+
+        if rewinding { rewound += 1; }
+        if rewinding && let Some(state) = rewind.pop_back() {
+            // Go back one step, and run one frame from there to draw its picture.
+            if snes.load_state(&state).is_ok() {
+                snes.run_frame();
+                snes.take_samples();
+                display_frame(&snes.bus.ppu, &mut frame, aspect);
+                p.present(&frame);
+                shown += 1;
+            }
         }
 
         snes.bus.cart.sync_battery();
