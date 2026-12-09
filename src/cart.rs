@@ -332,6 +332,9 @@ pub struct Cart {
     pub had_copier_header: bool,
     /// The extra chip, if there is one.
     pub chip: Chip,
+    /// Things the player should know about how the cartridge was loaded (like "using the
+    /// wrong DSP firmware because the right one is missing"). The frontend prints them.
+    pub warnings: Vec<String>,
 }
 
 impl Cart {
@@ -359,6 +362,7 @@ impl Cart {
         let header = Header::read(&data, best.header_offset());
         let mut sram = vec![0xff; header.sram_bytes()];
         let mut chip = Chip::None;
+        let mut warnings = Vec::new();
         if chip_kind(&header) == Some("Super FX") && best == MapMode::LoRom {
             // The RAM size is in the "extended header" just before the normal one ($FFBD).
             // Star Fox doesn't have one; it has 32 KB.
@@ -377,13 +381,25 @@ impl Cart {
             } else {
                 let names = dsp_firmware_names(&header.title);
                 let dir = firmware_dir();
-                names.iter().find_map(|n| std::fs::read(dir.join(n)).ok()).ok_or_else(|| {
-                    format!(
-                        "this game uses a DSP chip, and the chip's program (firmware) isn't included with Mode7                          because it belongs to Nintendo. Put a copy of {} in {}",
+                let found = names.iter().find_map(|n| std::fs::read(dir.join(n)).ok().map(|f| (*n, f)));
+                let Some((name, firmware)) = found else {
+                    return Err(format!(
+                        "this game uses a DSP chip, and the chip's program (firmware) isn't included with Mode7 \
+                         because it belongs to Nintendo. Put a copy of {} in {}",
                         names[0],
                         dir.display()
-                    )
-                })?
+                    ));
+                };
+                if name != names[0] {
+                    // A stand-in from the same chip family works, but not exactly like the
+                    // real chip (Pilotwings' DSP-1 rounds differently from the DSP-1B).
+                    warnings.push(format!(
+                        "this game was made with {} but it isn't in {}, so {name} is standing in (it may act a little differently)",
+                        names[0],
+                        dir.display()
+                    ));
+                }
+                firmware
             };
             let mut dsp = Upd7725::from_firmware(&firmware)?;
             if header.is_pal() { dsp.master_hz = 21_281_370; }
@@ -405,7 +421,7 @@ impl Cart {
         if chip_kind(&header) == Some("SA-1") && best == MapMode::LoRom {
             chip = Chip::Sa1(Box::new(Sa1::new(header.is_pal())));
         }
-        Ok(Cart { rom: data, sram, map: best, header, had_copier_header, chip })
+        Ok(Cart { rom: data, sram, map: best, header, had_copier_header, chip, warnings })
     }
 
     /// The name of the extra chip, or None.

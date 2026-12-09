@@ -68,6 +68,7 @@ fn main() {
         }
     };
     print_header(&cart);
+    for w in &cart.warnings { eprintln!("warning: {w}"); }
     if frames > 0 {
         run_frames(cart, frames, dump, wav);
         return;

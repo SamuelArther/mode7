@@ -621,6 +621,7 @@ pub fn play(args: &[String]) {
         },
         Err(_) => None,
     };
+    for w in &cart.warnings { eprintln!("[mode7] warning: {w}"); }
     let saver = SramSaver::new(&rom, &mut cart);
     let name = rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let title = format!("Mode7 - {name}");
