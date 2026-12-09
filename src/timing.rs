@@ -22,21 +22,26 @@
 //! |   88 | the PPU starts drawing this line (lines 1-224/239), pixel X at    |
 //! |      | dot 22 + X; it catches up whenever the CPU touches the PPU       |
 //! |  130 | first vblank line: the automatic joypad read starts              |
-//! |  538 | DRAM refresh: everything pauses for 40 cycles                    |
+//! | ~536 | DRAM refresh: everything pauses for 40 cycles (538 or 534, below) |
 //! | 1104 | the line is finished; then HDMA copies its bytes for the next line |
 //! | 1096 | H-blank starts ($4212 bit 6), until h = 4 on the next line       |
-//! | HTIME*4+14 | H-IRQ (dot HTIME + 3.5)                                    |
+//! | HTIME*4+14 | H-IRQ (dot HTIME + 3.5); past the end of the line it      |
+//! |      | spills into the next line                                        |
+//!
+//! The DRAM refresh "stutters": the first one is 538 cycles into the first line, and each
+//! one after that comes a whole number of 8-cycle steps after the one before, picking the
+//! spot closest to 536 (anomie's timing doc). A line is 1364 cycles, which isn't a
+//! multiple of 8, so the refresh hops between 538 and 534 from line to line.
 
 use crate::bus::Bus;
 
 /// Where things happen along a line (master cycles from the line start).
 const NMI_AT: u16 = 2;
-const V_IRQ_AT: u16 = 10;
 const HDMA_INIT_AT: u16 = 24;
 const OAM_RELOAD_AT: u16 = 40;
 const JOYPAD_AT: u16 = 130;
 const DRAW_START_AT: u16 = 88;
-const REFRESH_AT: u16 = 538;
+const FIRST_REFRESH_AT: u16 = 538;
 const HDMA_AT: u16 = 1104;
 const HBLANK_START: u16 = 1096;
 const HBLANK_END: u16 = 4;
@@ -61,20 +66,17 @@ pub struct Timing {
     nmi_line: bool,
     /// The CPU should take an NMI (handed over by `Snes::step`).
     pub nmi_request: bool,
+    /// Where this line's DRAM refresh starts (538 or 534, see the top of this file).
+    pub refresh_at: u16,
+    /// How long the line before this one was (the H-IRQ for HTIME=0 counts from it).
+    pub prev_line_len: u16,
+    /// An H-IRQ that was due past the end of the last line goes off here on this line.
+    pub irq_spill: Option<u16>,
 }
 
 impl Timing {
     pub fn new(pal: bool) -> Timing {
-        Timing { pal, vblank_line: 225, ..Default::default() }
-    }
-}
-
-/// Dot number -> master cycles from the start of the line (dots 323 and 327 are 6 long).
-fn dot_to_master(dot: u16) -> u16 {
-    match dot {
-        0..=323 => dot * 4,
-        324..=327 => dot * 4 + 2,
-        _ => dot * 4 + 4,
+        Timing { pal, vblank_line: 225, refresh_at: FIRST_REFRESH_AT, prev_line_len: 1364, ..Default::default() }
     }
 }
 
@@ -112,21 +114,32 @@ impl Bus {
         }
     }
 
-    /// Where on this line the H/V timer IRQ fires, if it does.
-    fn irq_position(&self) -> Option<u16> {
+    /// Where (counted from the start of this line) the H/V timer IRQ fires, if it does.
+    /// From anomie's timing doc: with HTIME=0 it's 1374 cycles after the start of the line
+    /// BEFORE (so about 10 cycles into this one; a V-IRQ is the same), otherwise 14 + HTIME*4
+    /// cycles after the start of this line. That can be past the end of the line (see
+    /// `new_line`).
+    fn irq_position_raw(&self) -> Option<u16> {
         let mode = (self.nmitimen >> 4) & 3;
         let v_match = self.timing.v == self.vtime;
         let h_pos = || -> Option<u16> {
-            if self.htime > 339 { return None; }
-            Some(dot_to_master(self.htime) + 14)
+            match self.htime {
+                0 => Some(1374 - self.timing.prev_line_len),
+                1..=339 => Some(14 + self.htime * 4),
+                _ => None, // there's no dot 340-511, so it never matches
+            }
         };
-        let pos = match mode {
+        match mode {
             0 => None,
             1 => h_pos(),
-            2 => if v_match { Some(V_IRQ_AT) } else { None },
-            _ => if !v_match { None } else if self.htime == 0 { Some(V_IRQ_AT) } else { h_pos() },
-        };
-        pos.filter(|&p| p < self.line_length())
+            2 => if v_match { Some(1374 - self.timing.prev_line_len) } else { None },
+            _ => if v_match { h_pos() } else { None },
+        }
+    }
+
+    /// The timer IRQ's spot on this line, if it's on this line.
+    fn irq_position(&self) -> Option<u16> {
+        self.irq_position_raw().filter(|&p| p < self.line_length())
     }
 
     /// $4212 bit 6.
@@ -138,10 +151,10 @@ impl Bus {
     fn next_event(&self) -> u16 {
         let h = self.timing.h;
         let mut next = self.line_length();
-        for p in [NMI_AT, V_IRQ_AT, HDMA_INIT_AT, OAM_RELOAD_AT, DRAW_START_AT, JOYPAD_AT, REFRESH_AT, HDMA_AT] {
+        for p in [NMI_AT, HDMA_INIT_AT, OAM_RELOAD_AT, DRAW_START_AT, JOYPAD_AT, self.timing.refresh_at, HDMA_AT] {
             if p > h && p < next { next = p; }
         }
-        if let Some(p) = self.irq_position() {
+        for p in [self.irq_position(), self.timing.irq_spill].into_iter().flatten() {
             if p > h && p < next { next = p; }
         }
         next
@@ -175,6 +188,22 @@ impl Bus {
         if self.irq_position() == Some(h) {
             self.irq_flag = true;
         }
+        if self.timing.irq_spill == Some(h) {
+            self.timing.irq_spill = None;
+            // (only if the timer IRQ is still switched on)
+            if self.nmitimen & 0x30 != 0 { self.irq_flag = true; }
+        }
+        if h == self.timing.refresh_at {
+            // The refresh makes time pass, so it goes last.
+            self.timing_event_at(h, v, first_vblank_line);
+            self.add_clock(REFRESH_CYCLES);
+            return;
+        }
+        self.timing_event_at(h, v, first_vblank_line);
+    }
+
+    /// The things at fixed spots of the line (see the table at the top of this file).
+    fn timing_event_at(&mut self, h: u16, v: u16, first_vblank_line: bool) {
         match h {
             NMI_AT if first_vblank_line => {
                 self.nmi_flag = true;
@@ -186,8 +215,7 @@ impl Bus {
             }
             HDMA_INIT_AT if v == 0 => self.hdma_init(),
             DRAW_START_AT if v >= 1 && !self.in_vblank => self.ppu.start_line(v),
-            // The refresh and HDMA both make time pass, so they go last.
-            REFRESH_AT => self.add_clock(REFRESH_CYCLES),
+            // HDMA makes time pass, so it goes last.
             HDMA_AT if !self.in_vblank => {
                 // The beam has passed the last pixel: finish the line before HDMA
                 // changes things for the next one.
@@ -199,6 +227,21 @@ impl Bus {
     }
 
     fn new_line(&mut self) {
+        let len = self.line_length();
+        // An H-IRQ due after the end of this line goes off early in the next one, except
+        // after the short line and the last line of a frame (anomie's timing doc).
+        let last_line = self.timing.v + 1 >= self.lines_per_frame();
+        self.timing.irq_spill = match self.irq_position_raw() {
+            Some(p) if p >= len && len != 1360 && !last_line => Some(p - len),
+            _ => None,
+        };
+        // The next refresh: a whole number of 8-cycle steps after this one, as close to
+        // 536 as possible.
+        let base = (self.timing.refresh_at as i32 - len as i32).rem_euclid(8);
+        let steps = (536 - base + 4) / 8; // round to the nearest step (ties go down)
+        let steps = if (536 - base) % 8 == 4 { steps - 1 } else { steps };
+        self.timing.refresh_at = (base + steps * 8) as u16;
+        self.timing.prev_line_len = len;
         self.timing.h = 0;
         self.timing.v += 1;
         if self.timing.v >= self.lines_per_frame() {
@@ -346,9 +389,36 @@ mod tests {
     }
 
     #[test]
+    fn refresh_hops_between_538_and_534() {
+        let mut bus = new_bus();
+        let mut spots = Vec::new();
+        for _ in 0..4 {
+            spots.push(bus.timing.refresh_at);
+            bus.add_clock(1364);
+        }
+        assert_eq!(spots, vec![538, 534, 538, 534]);
+    }
+
+    #[test]
+    fn h_irq_past_the_end_of_the_line_spills_into_the_next() {
+        let mut bus = new_bus();
+        bus.nmitimen = 0x10;
+        bus.htime = 339; // 14 + 339*4 = 1370: 6 cycles into the next line
+        bus.timing.v = 10;
+        while !bus.irq_flag { bus.add_clock(1); }
+        assert_eq!((bus.timing.v, bus.timing.h), (11, 6));
+        // HTIME = 0 goes off 1374 cycles after the start of the line before.
+        bus.htime = 0;
+        bus.irq_flag = false;
+        while !bus.irq_flag { bus.add_clock(1); }
+        assert_eq!(bus.timing.h, 10);
+    }
+
+    #[test]
     fn refresh_pauses_40_cycles() {
         let mut bus = new_bus();
         bus.timing.v = 100;
+        bus.timing.refresh_at = 538;
         bus.timing.h = 530;
         let before = bus.master_clock;
         bus.add_clock(20); // crosses the refresh at 538
@@ -360,6 +430,7 @@ mod tests {
 // Save states (src/state.rs): where the beam is.
 impl crate::state::Save for Timing {
     fn state(&mut self, s: &mut crate::state::State) {
-        crate::save_fields!(s, self, h, v, pal, frames, frame_ready, vblank_line, nmi_line, nmi_request);
+        crate::save_fields!(s, self, h, v, pal, frames, frame_ready, vblank_line, nmi_line, nmi_request,
+            refresh_at, prev_line_len, irq_spill);
     }
 }
