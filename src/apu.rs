@@ -88,6 +88,20 @@ pub struct ApuBus {
     pub aux: [u8; 2],
     /// SPC700 cycles since power on.
     pub cycles: u64,
+    /// What the timers count. Normally 1 per cycle, but a slowed-down access (TEST wait
+    /// states) counts 2, 4 or 8 while it takes 2, 5 or 10 cycles of real time. So the
+    /// timers run a little slow against real time with the bigger wait settings. (Worked
+    /// out from blargg's test_timer_speed measurements on a real SNES: see `access`.)
+    pub timer_clock: u64,
+    /// The SPC700's P flag (direct page at $01xx) as the current instruction started.
+    /// TEST only takes writes while it's clear (SNESdev wiki).
+    pub p_flag: bool,
+    /// What each timer's clock wire looked like last time (see `update_timer_lines`).
+    pub timer_line: [bool; 3],
+    /// The SPC700 has locked up: TEST's I/O speed bits were set to 2, which a real SNES
+    /// can't run with (blargg's speed_2_freezes2). The sound chip keeps going; only a
+    /// reset gets the SPC700 back.
+    pub frozen: bool,
 }
 
 impl ApuBus {
@@ -104,26 +118,50 @@ impl ApuBus {
     /// One SPC700 cycle passes: the DSP does one of its 32 steps, and the timers tick
     /// on the steps fullsnes's timing chart shows (T1 and T17).
     fn cycle(&mut self) {
-        let step = self.dsp.step;
         let writable = self.ram_writable();
         self.dsp.clock(&mut self.ram, writable);
-        if (step == 1 || step == 17) && self.timers_running() {
-            // The 64 kHz clock: every 16 cycles.
-            self.timers[2].tick();
-            // The 8 kHz clock: every 128 cycles (every 4th sample).
-            if step == 1 && self.cycles % 128 == 1 {
-                self.timers[0].tick();
-                self.timers[1].tick();
-            }
-        }
         self.cycles += 1;
     }
 
+    /// One count of the timers' clock (normally that's one cycle).
+    fn timer_clock_tick(&mut self) {
+        self.timer_clock += 1;
+        self.update_timer_lines();
+    }
+
+    /// Each timer listens to a clock wire that goes on and off: 8 kHz for timers 0 and 1
+    /// (on for 64 counts, off for 64), 64 kHz for timer 2 (on 8, off 8). TEST's two timer
+    /// bits work like a switch on that wire, and the timer counts each time the wire
+    /// it sees goes from on to off. So stopping the timers with TEST bit 0 while the
+    /// clock happens to be on looks just like a clock tick: blargg's test_timer_stop2
+    /// flips bit 0 quickly and gets extra counts on a real SNES.
+    fn update_timer_lines(&mut self) {
+        let c = self.timer_clock;
+        let running = self.timers_running();
+        let clock_on = [(c + 126) % 128 >= 64, (c + 126) % 128 >= 64, (c + 14) % 16 >= 8];
+        for i in 0..3 {
+            let line = clock_on[i] && running;
+            if self.timer_line[i] && !line {
+                self.timers[i].tick();
+            }
+            self.timer_line[i] = line;
+        }
+    }
+
     /// Spend the cycles for one access, including any wait states TEST asks for.
+    ///
+    /// The timers count 1, 2, 4 or 8 for an access with wait setting 0-3, while it takes
+    /// 1, 2, 5 or 10 cycles. blargg measured a loop of 2 RAM-speed cycles and 1 I/O-speed
+    /// cycle on a real SNES: against the timers it cost 3, 5, 9, 17 with the RAM setting
+    /// at 0-3, and 3, 4, 6, 10 with the I/O setting at 0-3, which is exactly 2x(1,2,4,8)
+    /// + 1x(1,2,4,8).
     fn access(&mut self, io_or_rom: bool) {
         let waits = if io_or_rom { self.test >> 6 } else { (self.test >> 4) & 3 };
         for _ in 0..1 + WAIT_CYCLES[waits as usize] {
             self.cycle();
+        }
+        for _ in 0..1u8 << waits {
+            self.timer_clock_tick();
         }
     }
 
@@ -147,7 +185,12 @@ impl ApuBus {
 
     fn write_io(&mut self, addr: u16, value: u8) {
         match addr {
-            0xf0 => self.test = value,
+            0xf0 if !self.p_flag => {
+                self.test = value;
+                if value >> 6 == 2 { self.frozen = true; }
+                self.update_timer_lines();
+            }
+            0xf0 => {}
             0xf1 => {
                 for (i, t) in self.timers.iter_mut().enumerate() {
                     let on = value & (1 << i) != 0;
@@ -195,7 +238,10 @@ impl spc700::Bus for ApuBus {
         }
     }
     fn idle(&mut self) {
-        self.access(false);
+        // Cycles that don't touch memory run at the I/O-and-ROM speed (TEST bits 6-7).
+        // blargg's test_timer_speed shows it: its loop's 3 idle cycles slow down with
+        // the I/O setting, not the RAM one.
+        self.access(true);
     }
 }
 
@@ -236,6 +282,10 @@ impl Apu {
                 port_out: [0; 4],
                 aux: [0; 2],
                 cycles: 0,
+                timer_clock: 0,
+                p_flag: false,
+                timer_line: [false; 3],
+                frozen: false,
             },
             synced_master: 0,
             credit: 0,
@@ -253,13 +303,24 @@ impl Apu {
 
     /// Run the SPC700 for one instruction.
     pub fn step(&mut self) {
+        self.cpu_step();
+    }
+
+    /// One SPC700 instruction (or, if it has locked up, one cycle of nothing).
+    fn cpu_step(&mut self) {
+        if self.bus.frozen {
+            self.bus.cycle();
+            self.bus.timer_clock_tick();
+            return;
+        }
+        self.bus.p_flag = self.cpu.psw & crate::spc700::FLAG_P != 0;
         self.cpu.step(&mut self.bus);
     }
 
     /// Run until at least this many SPC700 cycles have gone by since power on.
     pub fn run_cycles(&mut self, until: u64) {
         while self.bus.cycles < until {
-            self.cpu.step(&mut self.bus);
+            self.cpu_step();
         }
     }
 
@@ -270,7 +331,7 @@ impl Apu {
         self.credit += delta as i64 * self.ratio.0;
         while self.credit > 0 {
             let before = self.bus.cycles;
-            self.cpu.step(&mut self.bus);
+            self.cpu_step();
             self.credit -= (self.bus.cycles - before) as i64 * self.ratio.1;
         }
     }
@@ -546,7 +607,7 @@ impl crate::state::Save for Timer {
 
 impl crate::state::Save for ApuBus {
     fn state(&mut self, s: &mut crate::state::State) {
-        crate::save_fields!(s, self, ram, test, control, dsp_addr, port_in, port_out, aux, cycles);
+        crate::save_fields!(s, self, ram, test, control, dsp_addr, port_in, port_out, aux, cycles, timer_clock, p_flag, timer_line, frozen);
         s.subs("timer", &mut self.timers);
         s.sub("dsp", &mut self.dsp);
     }
