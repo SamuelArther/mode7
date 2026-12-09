@@ -1,7 +1,7 @@
 # Mode7
 
 A from-scratch Super Nintendo emulator by Samuel. Part of the same family as
-[HVC](https://github.com/SamuelArther/HVC), the NES emulator.
+[Sprite0](https://github.com/SamuelArther/Sprite0), the NES emulator.
 
 > Status: the foundation is in. The 65816 CPU passes all 5,080,400 SingleStepTests
 > (every register, every byte of memory, every bus cycle). Memory map, cartridges, the
@@ -70,7 +70,7 @@ It prints PASS/FAIL/SKIP for each ROM and saves our pictures in `tests/roms/out/
 
 ## The goal
 
-The most accurate SNES emulator out there, built the HVC way: our own code, proven by testing, simple to
+The most accurate SNES emulator out there, built the Sprite0 way: our own code, proven by testing, simple to
 use.
 
 Named after the SNES's famous **Mode 7** graphics mode, the rotating and scaling floor used in games like
