@@ -58,6 +58,8 @@ pub struct DmaChannel {
     pub hdma_done: bool,
     /// HDMA will copy data on the next scanline.
     pub hdma_do_transfer: bool,
+    /// An HDMA copy happened on this channel, which stops a general DMA running on it.
+    pub hdma_stopped_dma: bool,
 }
 
 impl Default for DmaChannel {
@@ -66,7 +68,7 @@ impl Default for DmaChannel {
         DmaChannel {
             control: 0xff, b_addr: 0xff, a_addr: 0xffff, a_bank: 0xff, count: 0xffff,
             indirect_bank: 0xff, table_addr: 0xffff, line_counter: 0xff, unused: 0xff,
-            hdma_done: true, hdma_do_transfer: false,
+            hdma_done: true, hdma_do_transfer: false, hdma_stopped_dma: false,
         }
     }
 }
@@ -155,11 +157,14 @@ impl Bus {
         // DMA starts lined up with an 8-cycle boundary, then has 8 cycles of setup.
         let to_boundary = (8 - self.master_clock % 8) % 8;
         self.dma_tick(to_boundary + 8);
+        for c in self.dma.iter_mut() { c.hdma_stopped_dma = false; }
         for ch in 0..8 {
             if enable & (1 << ch) == 0 { continue; }
             self.dma_tick(8); // each channel has 8 cycles of setup
             let mut position = 0;
             loop {
+                // If HDMA used this same channel in the meantime, this DMA is cut short.
+                if self.dma[ch].hdma_stopped_dma { break; }
                 let c = self.dma[ch];
                 let offset = c.pattern()[position % c.pattern().len()];
                 let a_full = (c.a_bank as u32) << 16 | c.a_addr as u32;
@@ -230,6 +235,7 @@ impl Bus {
             self.dma_tick(8);
             let c = self.dma[ch];
             if c.hdma_do_transfer {
+                self.dma[ch].hdma_stopped_dma = true;
                 for &offset in c.pattern() {
                     let c = self.dma[ch];
                     // Direct mode reads the data right out of the table;
@@ -450,5 +456,34 @@ mod tests {
         bus.hdma_line();
         assert!(bus.dma[0].hdma_done);
         assert_eq!(bus.b_bus_log, vec![(0x21, 0x42)]);
+    }
+
+    /// A general DMA on a channel that HDMA is also using gets stopped as soon as HDMA
+    /// copies something on that channel. (PeterLemon's Super FX demos start a DMA on their
+    /// HDMA channel by accident and rely on this.)
+    #[test]
+    fn hdma_stops_a_dma_on_the_same_channel() {
+        let mut bus = new_bus();
+        // Channel 1: HDMA, a repeating table writing $0F to $2100 every line.
+        bus.wram[0x2000..0x2003].copy_from_slice(&[0xff, 0x0f, 0x0f]);
+        bus.dma[1].control = 0;
+        bus.dma[1].b_addr = 0x00;
+        bus.dma[1].a_addr = 0x2000;
+        bus.dma[1].a_bank = 0x7e;
+        bus.hdma_enable = 1 << 1;
+        bus.hdma_init();
+        // Channel 0 copies long enough that an HDMA line happens during it.
+        setup(&mut bus, 0, 0x80, 0); // 65536 bytes to the WRAM port
+        bus.timing.v = 100;
+        bus.in_vblank = false;
+        bus.ppu.vblank = false;
+        // Channel 1's DMA would write 65536 bytes to $2100. HDMA only writes one per line
+        // (and channel 0's DMA lasts about 385 lines).
+        bus.dma[1].count = 0;
+        bus.b_bus_log.clear();
+        bus.run_general_dma(0b11);
+        let to_2100 = bus.b_bus_log.iter().filter(|&&(r, _)| r == 0x00).count();
+        assert!(to_2100 > 0, "HDMA still ran");
+        assert!(to_2100 < 1000, "channel 1's DMA should have been stopped by HDMA, but $2100 got {to_2100} writes");
     }
 }
