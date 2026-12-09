@@ -39,6 +39,26 @@ impl Snes {
         self.bus.apu.take_samples()
     }
 
+    /// Press the reset button. The CPU restarts from the reset vector and the CPU-side I/O
+    /// registers go back to their starting values. Memory (WRAM, VRAM...) is kept, like on
+    /// a real console. (On real hardware the sound computer resets too; TODO(apu).)
+    pub fn reset(&mut self) {
+        let b = &mut self.bus;
+        b.nmitimen = 0;
+        b.wrio = 0xff;
+        b.htime = 0x1ff;
+        b.vtime = 0x1ff;
+        b.fast_rom = false;
+        b.hdma_enable = 0;
+        b.nmi_flag = false;
+        b.irq_flag = false;
+        b.timing.nmi_request = false;
+        b.ppu.force_blank = true;
+        self.cpu.nmi_pending = false;
+        self.cpu.irq_line = false;
+        self.cpu.reset(&mut self.bus);
+    }
+
     /// Run until the PPU finishes a picture (the start of vertical blank).
     pub fn run_frame(&mut self) {
         self.bus.timing.frame_ready = false;
