@@ -84,8 +84,14 @@ fn main() {
 fn run_frames(cart: Cart, frames: u64, dump: Option<PathBuf>, wav: Option<PathBuf>) {
     let mut snes = Snes::new(cart);
     let started = std::time::Instant::now();
-    for _ in 0..frames {
+    // MODE7_DUMP_DIR=folder saves every frame as frame_00000.png ... (for making videos)
+    let every = std::env::var_os("MODE7_DUMP_DIR").map(PathBuf::from);
+    for n in 0..frames {
         snes.run_frame();
+        if let Some(dir) = &every {
+            let (w, h) = snes.bus.ppu.frame_size();
+            let _ = mode7::png::write_image(&dir.join(format!("frame_{n:05}.png")), w, h, &snes.bus.ppu.frame_rgb());
+        }
     }
     let secs = started.elapsed().as_secs_f64();
     println!(
