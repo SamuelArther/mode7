@@ -18,6 +18,9 @@ use crate::alu::Alu;
 use crate::cart::Cart;
 use crate::cpu;
 use crate::dma::DmaChannel;
+use crate::joypad::Joypads;
+use crate::ppu::Ppu;
+use crate::timing::Timing;
 
 pub const WRAM_SIZE: usize = 0x20000;
 
@@ -48,21 +51,21 @@ pub struct Bus {
     pub dma: [DmaChannel; 8],
     pub hdma_enable: u8,
 
-    // ----- Things the PPU / joypads will drive once they exist -----
+    // ----- timing, the picture chip, and the controllers -----
+    /// The H/V counters and the frame timing (src/timing.rs).
+    pub timing: Timing,
+    /// The picture chip (src/ppu.rs), registers $2100-$213F.
+    pub ppu: Ppu,
+    /// The controllers (src/joypad.rs).
+    pub joy: Joypads,
     /// $4210 bit 7: an NMI (start of vertical blank) happened. Cleared by reading $4210.
     pub nmi_flag: bool,
     /// $4211 bit 7: a timer IRQ happened. Cleared by reading $4211.
     pub irq_flag: bool,
-    /// $4212: in vertical blank, in horizontal blank, auto joypad read busy.
+    /// $4212 bit 7: in vertical blank.
     pub in_vblank: bool,
-    pub in_hblank: bool,
-    pub auto_joypad_busy: bool,
-    /// $4218-$421F: joypad 1-4 buttons from the automatic read.
-    pub joypad: [u16; 4],
 
-    // ----- B-bus stubs until the PPU and sound chip exist -----
-    /// The last value written to each PPU register $2100-$213F.
-    pub ppu_regs: [u8; 0x40],
+    // ----- B-bus stubs until the sound chip exists -----
     /// $2140-$2143 written by the CPU (for the sound CPU to read).
     pub apu_in: [u8; 4],
     /// $2140-$2143 as the CPU reads them (written by the sound CPU).
@@ -74,7 +77,11 @@ pub struct Bus {
 
 impl Bus {
     pub fn new(cart: Cart) -> Bus {
+        let pal = cart.header.is_pal();
         Bus {
+            timing: Timing::new(pal),
+            ppu: Ppu::new(pal),
+            joy: Joypads::new(),
             cart,
             wram: vec![0; WRAM_SIZE],
             wram_port_addr: 0,
@@ -91,10 +98,6 @@ impl Bus {
             nmi_flag: false,
             irq_flag: false,
             in_vblank: false,
-            in_hblank: false,
-            auto_joypad_busy: false,
-            joypad: [0; 4],
-            ppu_regs: [0; 0x40],
             apu_in: [0; 4],
             apu_out: [0; 4],
             log_b_bus: false,
@@ -126,13 +129,13 @@ impl Bus {
 
     /// One CPU cycle of `cycles` master clocks goes by.
     fn cpu_tick(&mut self, cycles: u64) {
-        self.master_clock += cycles;
+        self.add_clock(cycles);
         self.alu.step();
     }
 
     /// Time that passes during DMA (the CPU is paused).
     pub(crate) fn dma_tick(&mut self, cycles: u64) {
-        self.master_clock += cycles;
+        self.add_clock(cycles);
     }
 
     pub(crate) fn is_wram(&self, addr: u32) -> bool {
@@ -162,8 +165,10 @@ impl Bus {
             match a {
                 0x0000..=0x1fff => return Some(self.wram[a as usize]),
                 0x2100..=0x21ff => return self.b_bus_read(a as u8),
-                // TODO(joypad): old-style serial joypad ports. Bits 2-7 are open bus.
-                0x4016 | 0x4017 => return Some(self.mdr & 0xfc),
+                // Serial joypad ports. $4016 bits 2-7 are open bus; $4017 bits 2-4 are
+                // wired to ground (read as 1) and bits 5-7 are open bus.
+                0x4016 => return Some((self.mdr & 0xfc) | self.joy.read_port(0)),
+                0x4017 => return Some((self.mdr & 0xe0) | 0x1c | self.joy.read_port(1)),
                 0x4200..=0x421f => return self.io_read(a),
                 0x4300..=0x437f => return self.dma[((a >> 4) & 7) as usize].read(a & 0xf),
                 0x2000..=0x5fff => return None,
@@ -185,7 +190,7 @@ impl Bus {
             match a {
                 0x0000..=0x1fff => { self.wram[a as usize] = value; return; }
                 0x2100..=0x21ff => { self.b_bus_write(a as u8, value); return; }
-                0x4016 => return, // TODO(joypad): joypad latch
+                0x4016 => { self.joy.write_strobe(value); return; }
                 0x4200..=0x421f => { self.io_write(a, value); return; }
                 0x4300..=0x437f => { self.dma[((a >> 4) & 7) as usize].write(a & 0xf, value); return; }
                 0x2000..=0x5fff => return,
@@ -199,7 +204,9 @@ impl Bus {
 
     pub(crate) fn b_bus_read(&mut self, reg: u8) -> Option<u8> {
         match reg {
-            // TODO(ppu): $2134-$213F PPU read registers.
+            // $2137: reading it latches the H/V counters (the value itself is open bus).
+            0x37 => { self.latch_counters(); None }
+            0x00..=0x3f => self.ppu.read(reg),
             0x40..=0x7f => Some(self.apu_out[(reg & 3) as usize]),
             0x80 => {
                 // WMDATA: read WRAM through the port, then move to the next byte.
@@ -214,8 +221,7 @@ impl Bus {
     pub(crate) fn b_bus_write(&mut self, reg: u8, value: u8) {
         if self.log_b_bus { self.b_bus_log.push((reg, value)); }
         match reg {
-            // TODO(ppu): the PPU isn't built yet, so just remember what was written.
-            0x00..=0x3f => self.ppu_regs[reg as usize] = value,
+            0x00..=0x3f => self.ppu.write(reg, value),
             // TODO(apu): the sound CPU isn't built yet.
             0x40..=0x7f => self.apu_in[(reg & 3) as usize] = value,
             0x80 => {
@@ -238,6 +244,7 @@ impl Bus {
                 // RDNMI: bit 7 = NMI flag (reading clears it), bits 0-3 = CPU version (2).
                 let v = (self.nmi_flag as u8) << 7 | (self.mdr & 0x70) | 0x02;
                 self.nmi_flag = false;
+                self.update_nmi_line();
                 v
             }
             0x4211 => {
@@ -248,7 +255,10 @@ impl Bus {
             }
             0x4212 => {
                 // HVBJOY: bit 7 = vblank, bit 6 = hblank, bit 0 = auto joypad read busy.
-                (self.in_vblank as u8) << 7 | (self.in_hblank as u8) << 6 | (self.mdr & 0x3e) | self.auto_joypad_busy as u8
+                (self.in_vblank as u8) << 7
+                    | (self.in_hblank() as u8) << 6
+                    | (self.mdr & 0x3e)
+                    | self.joy.auto_busy(self.master_clock) as u8
             }
             0x4213 => self.wrio, // RDIO: nothing plugged in, so the pins read what WRIO drives
             0x4214 => self.alu.rddiv as u8,
@@ -256,7 +266,7 @@ impl Bus {
             0x4216 => self.alu.rdmpy as u8,
             0x4217 => (self.alu.rdmpy >> 8) as u8,
             0x4218..=0x421f => {
-                let pad = self.joypad[((a - 0x4218) / 2) as usize];
+                let pad = self.joy.auto_value(((a - 0x4218) / 2) as usize, self.master_clock);
                 if a & 1 == 0 { pad as u8 } else { (pad >> 8) as u8 }
             }
             _ => return None, // $4200-$420F are write-only
@@ -265,8 +275,20 @@ impl Bus {
 
     fn io_write(&mut self, a: u16, value: u8) {
         match a {
-            0x4200 => self.nmitimen = value, // TODO(ppu): turning NMI on during vblank fires one right away
-            0x4201 => self.wrio = value,     // TODO(ppu): bit 7 going 1->0 latches the H/V counters
+            0x4200 => {
+                self.nmitimen = value;
+                // Turning the timer IRQ off also clears its flag.
+                if value & 0x30 == 0 { self.irq_flag = false; }
+                // Turning NMIs on during vblank (flag still set) fires one right away.
+                self.update_nmi_line();
+            }
+            0x4201 => {
+                // Bit 7 going from 1 to 0 latches the H/V counters (like reading $2137).
+                if self.wrio & 0x80 != 0 && value & 0x80 == 0 {
+                    self.latch_counters();
+                }
+                self.wrio = value;
+            }
             0x4202 => self.alu.wrmpya = value,
             0x4203 => self.alu.start_multiply(value),
             0x4204 => self.alu.wrdiv = (self.alu.wrdiv & 0xff00) | value as u16,

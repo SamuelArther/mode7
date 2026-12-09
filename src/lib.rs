@@ -9,5 +9,8 @@ pub mod cart;
 pub mod cpu;
 pub mod disasm;
 pub mod dma;
+pub mod joypad;
+pub mod ppu;
 pub mod snes;
 pub mod spc700;
+pub mod timing;

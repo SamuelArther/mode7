@@ -1,7 +1,7 @@
 //! The whole console wired together: the CPU plus everything on its bus.
 //!
-//! For now that's the CPU, memory, cartridge, math unit and DMA. The picture chip (PPU)
-//! and the sound computer (SPC700 + DSP) plug in here later.
+//! The CPU, memory, cartridge, math unit, DMA, the picture chip (PPU) with its timing,
+//! and the controllers. The sound computer (SPC700 + DSP) plugs in here too.
 
 use crate::bus::Bus;
 use crate::cart::Cart;
@@ -23,5 +23,20 @@ impl Snes {
     /// Run one CPU instruction (or one interrupt, or one sleeping cycle).
     pub fn step(&mut self) {
         self.cpu.step(&mut self.bus);
+        // Hand the interrupt wires over to the CPU. It looks at them before its next
+        // instruction. (A real 65816 looks a cycle earlier, near the end of the instruction.)
+        if self.bus.timing.nmi_request {
+            self.bus.timing.nmi_request = false;
+            self.cpu.nmi_pending = true;
+        }
+        self.cpu.irq_line = self.bus.irq_flag;
+    }
+
+    /// Run until the PPU finishes a picture (the start of vertical blank).
+    pub fn run_frame(&mut self) {
+        self.bus.timing.frame_ready = false;
+        while !self.bus.timing.frame_ready {
+            self.step();
+        }
     }
 }

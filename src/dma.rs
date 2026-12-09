@@ -265,7 +265,17 @@ mod tests {
         rom[0x7ffd] = 0x80;
         let mut bus = Bus::new(Cart::from_bytes(rom).unwrap());
         bus.log_b_bus = true;
+        quiet(&mut bus);
         bus
+    }
+
+    /// Park the TV beam in vertical blank just after the DRAM refresh, so no HDMA or
+    /// refresh pause gets mixed into these tests.
+    fn quiet(bus: &mut Bus) {
+        bus.timing.v = 230;
+        bus.timing.h = 540;
+        bus.in_vblank = true;
+        bus.ppu.vblank = true;
     }
 
     /// Set channel 0 up to copy `count` bytes from WRAM $7E:1000 using a pattern.
@@ -342,6 +352,7 @@ mod tests {
         let mut rom = vec![0u8; 0x8000];
         rom[0..4].copy_from_slice(&[1, 2, 3, 4]);
         let mut bus = Bus::new(Cart::from_bytes(rom).unwrap());
+        quiet(&mut bus);
         bus.wram_port_addr = 0x1_2000;
         bus.dma[0] = Default::default();
         bus.dma[0].control = 0;
