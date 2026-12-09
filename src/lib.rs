@@ -18,4 +18,5 @@ pub mod snes;
 pub mod spc700;
 pub mod superfx;
 pub mod timing;
+pub mod upd7725;
 pub mod wav;

@@ -16,6 +16,7 @@
 
 use std::fmt;
 use crate::superfx::{self, SuperFx};
+use crate::upd7725::Upd7725;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MapMode {
@@ -247,6 +248,57 @@ pub enum Chip {
     /// The Super FX / GSU (Star Fox, Stunt Race FX, Vortex, Dirt Trax FX, Doom,
     /// Yoshi's Island, Winter Gold). Its RAM is the cartridge's `sram`.
     SuperFx(Box<SuperFx>),
+    /// A DSP-1/2/3/4 (Pilotwings, Super Mario Kart, Dungeon Master, SD Gundam GX, Top Gear
+    /// 3000...): a NEC uPD77C25 running Nintendo's firmware, and where its ports sit.
+    Dsp(Box<Upd7725>, DspPorts),
+}
+
+/// Where the DSP's two ports (DR = data, SR = status) show up for the SNES.
+#[derive(Clone, Copy, Debug)]
+pub struct DspPorts {
+    /// Banks (bank & $7F) from `first_bank` to `last_bank`...
+    first_bank: u8,
+    last_bank: u8,
+    /// ...addresses from `first_addr` to `last_addr`.
+    first_addr: u16,
+    last_addr: u16,
+    /// The address bit that picks SR instead of DR.
+    status_bit: u16,
+}
+
+impl DspPorts {
+    /// Some(true) = SR, Some(false) = DR, None = not the DSP.
+    fn port(&self, bank: u8, addr: u16) -> Option<bool> {
+        let b = bank & 0x7f;
+        if b < self.first_bank || b > self.last_bank || addr < self.first_addr || addr > self.last_addr {
+            return None;
+        }
+        Some(addr & self.status_bit != 0)
+    }
+}
+
+/// Where the DSP firmware files live: $MODE7_FIRMWARE_DIR, or ~/.mode7/firmware.
+pub fn firmware_dir() -> std::path::PathBuf {
+    if let Some(dir) = std::env::var_os("MODE7_FIRMWARE_DIR") { return dir.into(); }
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).unwrap_or_default();
+    std::path::PathBuf::from(home).join(".mode7").join("firmware")
+}
+
+/// Which firmware files a DSP game can use, best first. The header doesn't say which DSP
+/// a game has, so the few games with the rarer ones are known by their titles.
+fn dsp_firmware_names(title: &str) -> &'static [&'static str] {
+    let t = title.to_uppercase();
+    if t.contains("DUNGEON MASTER") {
+        &["dsp2.rom"]
+    } else if t.contains("TOP GEAR 3000") || t.contains("PLANETS CHAMP") {
+        &["dsp4.rom"]
+    } else if t.starts_with("SD") && t.ends_with("GX") {
+        &["dsp3.rom"] // SD Gundam GX (the middle of its title is in Japanese letters)
+    } else if t.contains("PILOTWINGS") {
+        &["dsp1.rom", "dsp1b.rom"] // made with the first DSP-1 (and its known glitch)
+    } else {
+        &["dsp1b.rom", "dsp1.rom"]
+    }
 }
 
 /// Which chip the header asks for. The cartridge type byte ($FFD6) has the chip in its top
@@ -254,6 +306,7 @@ pub enum Chip {
 fn chip_kind(header: &Header) -> Option<&'static str> {
     if header.cart_type & 0x0f < 3 { return None; }
     match header.cart_type >> 4 {
+        0x0 if header.cart_type <= 0x06 => Some("DSP"),
         0x1 => Some("Super FX"),
         _ => None,
     }
@@ -307,6 +360,39 @@ impl Cart {
             let version = if data.len() > 0x10_0000 { 4 } else { 1 };
             chip = Chip::SuperFx(Box::new(SuperFx::new(version)));
         }
+        if chip_kind(&header) == Some("DSP") {
+            // Ideally the 8 KB firmware is stuck onto the end of the game's file.
+            let appended = data.len() % 0x8000 == 0x2000;
+            let firmware = if appended {
+                data.split_off(data.len() - 0x2000)
+            } else {
+                let names = dsp_firmware_names(&header.title);
+                let dir = firmware_dir();
+                names.iter().find_map(|n| std::fs::read(dir.join(n)).ok()).ok_or_else(|| {
+                    format!(
+                        "this game uses a DSP chip, and the chip's program (firmware) isn't included with Mode7                          because it belongs to Nintendo. Put a copy of {} in {}",
+                        names[0],
+                        dir.display()
+                    )
+                })?
+            };
+            let mut dsp = Upd7725::from_firmware(&firmware)?;
+            if header.is_pal() { dsp.master_hz = 21_281_370; }
+            let ports = match best {
+                MapMode::LoRom if data.len() > 0x10_0000 => DspPorts {
+                    first_bank: 0x60, last_bank: 0x6f, first_addr: 0x0000, last_addr: 0x7fff, status_bit: 0x4000,
+                },
+                MapMode::LoRom => DspPorts {
+                    // With save RAM (DSP-2, DSP-3) the ports start at bank $20.
+                    first_bank: if sram.is_empty() { 0x30 } else { 0x20 },
+                    last_bank: 0x3f, first_addr: 0x8000, last_addr: 0xffff, status_bit: 0x4000,
+                },
+                _ => DspPorts {
+                    first_bank: 0x00, last_bank: 0x1f, first_addr: 0x6000, last_addr: 0x7fff, status_bit: 0x1000,
+                },
+            };
+            chip = Chip::Dsp(Box::new(dsp), ports);
+        }
         Ok(Cart { rom: data, sram, map: best, header, had_copier_header, chip })
     }
 
@@ -315,6 +401,7 @@ impl Cart {
         match self.chip {
             Chip::None => None,
             Chip::SuperFx(_) => Some("Super FX"),
+            Chip::Dsp(..) => Some("DSP"),
         }
     }
 
@@ -371,6 +458,7 @@ impl Cart {
         match &mut self.chip {
             Chip::None => {}
             Chip::SuperFx(fx) => fx.run_until(&mut superfx::Mem { rom: &self.rom, ram: &mut self.sram }, now),
+            Chip::Dsp(dsp, _) => dsp.run_until(now),
         }
     }
 
@@ -379,6 +467,7 @@ impl Cart {
         match &self.chip {
             Chip::None => false,
             Chip::SuperFx(fx) => fx.irq_line(),
+            Chip::Dsp(..) => false,
         }
     }
 
@@ -387,6 +476,7 @@ impl Cart {
         match &mut self.chip {
             Chip::None => {}
             Chip::SuperFx(fx) => fx.reset(),
+            Chip::Dsp(dsp, _) => dsp.reset(),
         }
     }
 
@@ -413,6 +503,10 @@ impl Cart {
                     _ => None,
                 }
             }
+            Chip::Dsp(dsp, ports) => match ports.port(bank, addr) {
+                Some(status) => Some(dsp.snes_read(status)),
+                None => self.read(bank, addr),
+            },
         }
     }
 
@@ -439,6 +533,10 @@ impl Cart {
                     self.sram[mirror(offset, ram_len)] = value;
                 }
             }
+            Chip::Dsp(dsp, ports) => match ports.port(bank, addr) {
+                Some(status) => dsp.snes_write(status, value),
+                None => self.write(bank, addr, value),
+            },
         }
     }
 }
@@ -503,6 +601,44 @@ mod tests {
         assert_eq!(mirror(0x40_0000, size), 0);
         // power-of-two sizes just wrap
         assert_eq!(mirror(0x9_0000, 0x8_0000), 0x1_0000);
+    }
+
+    /// A DSP-1 game with its firmware stuck on the end: the chip is found, and its ports
+    /// show up at $30-$3F:8000 (DR) and $C000 (SR) for a 1 MB LoROM game.
+    #[test]
+    fn dsp_cart_with_appended_firmware() {
+        let mut data = fake_rom(0x10_0000, MapMode::LoRom);
+        data[0x7fc0 + 0x16] = 0x03; // ROM + DSP
+        data[0x7fc0 + 0x18] = 0x00; // no save RAM
+        // Firmware: "LD $0400 -> SR" (8-bit DR, newest layout), then "LD $00A5 -> DR",
+        // then loop forever.
+        let mut firmware = vec![0u8; 0x2000];
+        let ops: [u32; 3] = [0xc0_0000 | 0x0400 << 6 | 7, 0xc0_0000 | 0x00a5 << 6 | 6, 0x80_0000 | 0x100 << 13 | 2 << 2];
+        for (i, op) in ops.iter().enumerate() {
+            firmware[i * 3..i * 3 + 3].copy_from_slice(&op.to_le_bytes()[..3]);
+        }
+        data.extend(firmware);
+        let mut cart = Cart::from_bytes(data).unwrap();
+        assert_eq!(cart.chip_name(), Some("DSP"));
+        assert_eq!(cart.rom.len(), 0x10_0000, "the firmware isn't part of the game ROM");
+        let sr = cart.cpu_read(0xb0, 0xc000, 100);
+        assert_eq!(sr, Some(0x84), "RQM + 8-bit mode");
+        assert_eq!(cart.cpu_read(0x30, 0x8000, 100), Some(0xa5));
+        assert_eq!(cart.cpu_read(0x30, 0xc000, 100), Some(0x04), "reading DR lowered RQM");
+        // Other banks are still plain ROM.
+        assert_eq!(cart.cpu_read(0x00, 0x8000, 100), Some(cart.rom[0]));
+    }
+
+    #[test]
+    fn dsp_cart_without_firmware_explains_why() {
+        let mut data = fake_rom(0x10_0000, MapMode::LoRom);
+        data[0x7fc0 + 0x16] = 0x03;
+        // Point the firmware folder somewhere empty. (Changing the environment is "unsafe" because
+        // other threads might read it at the same moment; no other test uses this variable.)
+        let empty = std::env::temp_dir().join("mode7-no-firmware-here");
+        unsafe { std::env::set_var("MODE7_FIRMWARE_DIR", &empty); }
+        let err = Cart::from_bytes(data).err().unwrap();
+        assert!(err.contains("dsp1b.rom"), "{err}");
     }
 
     #[test]
