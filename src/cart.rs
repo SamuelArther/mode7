@@ -704,3 +704,28 @@ mod tests {
         assert_eq!(hi.sram_offset(0x00, 0x6000), None);
     }
 }
+
+// Save states (src/state.rs): the save RAM and the extra chip (not the ROM: it never changes).
+impl crate::state::Save for Cart {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, sram);
+        match &mut self.chip {
+            Chip::None => {}
+            Chip::SuperFx(c) => s.sub("superfx", &mut **c),
+            Chip::Dsp(c, _) => s.sub("dsp", &mut **c),
+            Chip::Sa1(c) => s.sub("sa1", &mut **c),
+        }
+    }
+}
+
+impl Cart {
+    /// A fingerprint of the ROM, so a save state can't be loaded into the wrong game.
+    /// (FNV-1a: mix in each byte, multiply by a big prime.)
+    pub fn fingerprint(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in &self.rom {
+            h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+        h
+    }
+}

@@ -164,3 +164,10 @@ mod tests {
         assert_eq!(alu.rdmpy, 1234);
     }
 }
+
+// Save states (src/state.rs): every value the multiplier/divider has.
+impl crate::state::Save for Alu {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, wrmpya, wrdiv, rdmpy, rddiv, shift, multiply_steps_left, divide_steps_left);
+    }
+}

@@ -586,3 +586,20 @@ mod tests {
         assert_eq!(dsp.instructions, 7_600_035, "100 master clocks = 35.4 chip clocks");
     }
 }
+
+// Save states (src/state.rs): the registers and RAM (the firmware itself isn't saved: it
+// never changes, and it comes from the firmware file).
+impl crate::state::Save for Flags {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, s0, s1, c, z, ov0, ov1);
+    }
+}
+
+impl crate::state::Save for Upd7725 {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, ram, pc, stack, sp, a, b, tr, trb, k, l, dp, rp, dr, sr, so,
+            clock_hz, master_hz, master, remainder, instructions);
+        s.sub("fa", &mut self.fa);
+        s.sub("fb", &mut self.fb);
+    }
+}

@@ -18,12 +18,13 @@ use crate::cpu::{self, Cpu};
 
 /// What part of the cartridge an access touches. The two CPUs share these, and when both
 /// want the same one at the same moment, the SA-1 has to wait.
-#[derive(Clone, Copy, PartialEq, Debug)]
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
 pub enum Region {
     Rom,
     Bwram,
     Iram,
     Io,
+    #[default]
     None,
 }
 
@@ -1001,5 +1002,34 @@ mod tests {
         sa1.run_until(&rom, &mut bwram, start + 52);
         // One NOP is 2 cycles (4 master clocks); its fetch had to wait for the SNES.
         assert!(sa1.io.clock >= start + 54);
+    }
+}
+
+// Save states (src/state.rs). Which part of the cartridge is busy is saved as a number 0-4.
+impl crate::state::Value for Region {
+    fn put(&self, out: &mut Vec<u8>) { out.push(*self as u8); }
+    fn take(&mut self, input: &mut &[u8]) -> Option<()> {
+        let mut n = 0u8;
+        crate::state::Value::take(&mut n, input)?;
+        *self = [Region::Rom, Region::Bwram, Region::Iram, Region::Io, Region::None].get(n as usize).copied()?;
+        Some(())
+    }
+}
+
+impl crate::state::Save for Sa1Io {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, iram, ccnt, sie, snes_flags, scnt, cie, sa1_flags,
+            crv, cnv, civ, snv, siv, reset_pending, nmi_pending,
+            tmc, hcnt, vcnt, h, v, latched_h, latched_v, timer_clock, pal,
+            mmc, bmaps, bmap, sbwe, cbwe, bwpa, siwp, ciwp, bbf,
+            dcnt, cdma, sda, dda, dtc, brf, cc1_active, cc2_row, cc2_tile, dma_done_at,
+            mcnt, ma, mb, mr, overflow, vbd, vda, vbit, clock, snes_busy, mdr);
+    }
+}
+
+impl crate::state::Save for Sa1 {
+    fn state(&mut self, s: &mut crate::state::State) {
+        s.sub("cpu", &mut self.cpu);
+        s.sub("io", &mut self.io);
     }
 }

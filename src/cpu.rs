@@ -1179,3 +1179,11 @@ mod tests {
         assert_eq!(cpu.pc, 0x8001);
     }
 }
+
+// Save states (src/state.rs): the registers and the interrupt wires.
+// (The SA-1's CPU uses this too.)
+impl crate::state::Save for Cpu {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, a, x, y, s, d, pc, pbr, dbr, p, e, waiting, stopped, nmi_pending, irq_line);
+    }
+}

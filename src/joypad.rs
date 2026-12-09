@@ -158,3 +158,10 @@ mod tests {
         assert_eq!(j.auto_value(1, 1000 + AUTO_READ_CYCLES), 0);
     }
 }
+
+// Save states (src/state.rs): the controllers' wires and shift registers.
+impl crate::state::Save for Joypads {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, buttons, connected, strobe, shift, auto_result, auto_before, auto_start);
+    }
+}

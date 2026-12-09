@@ -745,3 +745,10 @@ impl Spc700 {
         self.nz(self.a);
     }
 }
+
+// Save states (src/state.rs): the sound CPU's registers.
+impl crate::state::Save for Spc700 {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, a, x, y, sp, pc, psw, halted, halt_read_next);
+    }
+}

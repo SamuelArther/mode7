@@ -536,3 +536,26 @@ mod tests {
         assert!((32_030 * 2..=32_050 * 2).contains(&samples.len()), "{}", samples.len());
     }
 }
+
+// Save states (src/state.rs): the whole sound computer.
+impl crate::state::Save for Timer {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, enabled, target, stage2, output);
+    }
+}
+
+impl crate::state::Save for ApuBus {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, ram, test, control, dsp_addr, port_in, port_out, aux, cycles);
+        s.subs("timer", &mut self.timers);
+        s.sub("dsp", &mut self.dsp);
+    }
+}
+
+impl crate::state::Save for Apu {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, synced_master, credit, ratio);
+        s.sub("cpu", &mut self.cpu);
+        s.sub("bus", &mut self.bus);
+    }
+}

@@ -1100,3 +1100,21 @@ mod tests {
         assert_eq!(word(0xfffc), 0x0100);
     }
 }
+
+// Save states (src/state.rs): every register, the caches, and the chip's clock.
+impl crate::state::Save for PixelCache {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, x, y, flags, color);
+    }
+}
+
+impl crate::state::Save for SuperFx {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, r, z, cy, s, ov, go, alt1, alt2, b, irq, sreg, dreg,
+            pbr, rombr, rambr, cbr, scbr, scmr, colr, por, bramr, cfgr, clsr, vcr,
+            latch, pipe, refill, jump_to, ljmp_bank, r14_changed, cache, cache_lines,
+            rom_buffer, rom_ready, rom_free, ram_free, ram_addr, clock);
+        s.sub("primary", &mut self.primary);
+        s.sub("secondary", &mut self.secondary);
+    }
+}

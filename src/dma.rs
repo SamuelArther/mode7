@@ -487,3 +487,11 @@ mod tests {
         assert!(to_2100 < 1000, "channel 1's DMA should have been stopped by HDMA, but $2100 got {to_2100} writes");
     }
 }
+
+// Save states (src/state.rs): one channel's registers and HDMA progress.
+impl crate::state::Save for DmaChannel {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, control, b_addr, a_addr, a_bank, count, indirect_bank, table_addr,
+            line_counter, unused, hdma_done, hdma_do_transfer, hdma_stopped_dma);
+    }
+}

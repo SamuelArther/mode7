@@ -17,6 +17,7 @@ pub mod ppu;
 pub mod sa1;
 pub mod snes;
 pub mod spc700;
+pub mod state;
 pub mod superfx;
 pub mod timing;
 pub mod upd7725;

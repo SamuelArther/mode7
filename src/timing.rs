@@ -319,3 +319,10 @@ mod tests {
         assert_eq!(bus.timing.h, 590);
     }
 }
+
+// Save states (src/state.rs): where the beam is.
+impl crate::state::Save for Timing {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, h, v, pal, frames, frame_ready, vblank_line, nmi_line, nmi_request);
+    }
+}

@@ -1348,3 +1348,28 @@ mod tests {
         assert_eq!(Ppu::direct_color(0x01, 0), 4);
     }
 }
+
+// Save states (src/state.rs): all three memories, every register, and the picture.
+impl crate::state::Save for Bg {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, map_base, map_size, tile_base, hofs, vofs, big_tiles, mosaic);
+    }
+}
+
+impl crate::state::Save for Ppu {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, vram, cgram, oam, force_blank, brightness,
+            obj_size, obj_base, obj_gap, oam_reload, oam_addr, oam_priority, oam_latch,
+            mode, bg3_priority, mosaic_size, bg_old, m7_old,
+            vram_step, vram_remap, vram_incr_high, vram_addr, vram_latch,
+            m7_hflip, m7_vflip, m7_over, m7a, m7b, m7c, m7d, m7x, m7y, m7hofs, m7vofs,
+            cg_addr, cg_high, cg_latch, win_sel, win_logic, wh, tm, ts, tmw, tsw, cgwsel, cgadsub, fixed,
+            setini, ppu1_mdr, ppu2_mdr, h_latch, v_latch, h_flip, v_flip, counters_latched,
+            time_over, range_over, field, pal, vblank, mosaic_y, mosaic_left,
+            cur_hires, cur_interlace, cur_overscan, frame_hires, frame_interlace, frame_overscan);
+        s.subs("bg", &mut self.bg);
+        // The finished picture (so loading shows it right away, and so an interlaced
+        // picture's other half is there). Rewind leaves it out to save memory.
+        if !s.without_picture { s.val("framebuffer", &mut self.framebuffer); }
+    }
+}

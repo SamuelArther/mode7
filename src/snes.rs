@@ -6,16 +6,20 @@
 use crate::bus::Bus;
 use crate::cart::Cart;
 use crate::cpu::Cpu;
+use crate::state::{Save, State};
 
 pub struct Snes {
     pub cpu: Cpu,
     pub bus: Bus,
+    /// After loading a save state: names in it that nothing used (should be none; the
+    /// save state tests check).
+    pub last_state_unused: Vec<String>,
 }
 
 impl Snes {
     /// Plug in a cartridge and press the power button.
     pub fn new(cart: Cart) -> Snes {
-        let mut snes = Snes { cpu: Cpu::new(), bus: Bus::new(cart) };
+        let mut snes = Snes { cpu: Cpu::new(), bus: Bus::new(cart), last_state_unused: Vec::new() };
         snes.cpu.reset(&mut snes.bus);
         snes
     }
@@ -68,5 +72,73 @@ impl Snes {
         while !self.bus.timing.frame_ready {
             self.step();
         }
+    }
+
+    // ---------- save states (src/state.rs) ----------
+
+    /// Make a save state: everything needed to come back to this exact moment.
+    pub fn save_state(&mut self) -> Vec<u8> {
+        let mut s = State::for_saving();
+        // Which game this is for, so it can't be loaded into a different one.
+        s.val("game.fingerprint", &mut self.bus.cart.fingerprint());
+        s.val("game.title", &mut self.bus.cart.header.title.as_bytes().to_vec());
+        self.state(&mut s);
+        s.to_bytes()
+    }
+
+    /// Go back to the moment a save state was made. If the state is for another game, or
+    /// damaged, nothing changes and you get a message saying why.
+    pub fn load_state(&mut self, data: &[u8]) -> Result<(), String> {
+        let mut s = State::from_bytes(data)?;
+        if let Some(fp) = s.raw("game.fingerprint")
+            && fp != self.bus.cart.fingerprint().to_le_bytes() {
+            let title = s.raw("game.title").and_then(|t| t.get(4..)).map(String::from_utf8_lossy).unwrap_or_default();
+            return Err(format!("that save state is for a different game ({})", title.trim()));
+        }
+        s.val("game.fingerprint", &mut 0u64);
+        s.val("game.title", &mut Vec::<u8>::new());
+        self.put_back(s)
+    }
+
+    /// A quick save state for rewind: no picture and no fingerprint (it never leaves memory).
+    pub fn snapshot(&mut self) -> Vec<u8> {
+        let mut s = State::for_saving();
+        s.without_picture = true;
+        self.state(&mut s);
+        s.to_bytes()
+    }
+
+    /// Go back to a `snapshot`.
+    pub fn load_snapshot(&mut self, data: &[u8]) -> Result<(), String> {
+        let mut s = State::from_bytes(data)?;
+        s.without_picture = true;
+        self.put_back(s)
+    }
+
+    fn put_back(&mut self, mut s: State) -> Result<(), String> {
+        // Keep a copy of how things are now, in case the state turns out to be damaged
+        // halfway through (then we put this copy back, so you never get a half-loaded mess).
+        let before = self.snapshot();
+        let picture = self.bus.ppu.framebuffer.clone();
+        self.state(&mut s);
+        if let Some(bad) = s.broken().first() {
+            let msg = format!("that save state is damaged ({bad} doesn't make sense)");
+            let mut undo = State::from_bytes(&before).expect("our own snapshot");
+            undo.without_picture = true;
+            self.state(&mut undo);
+            self.bus.ppu.framebuffer = picture;
+            return Err(msg);
+        }
+        // Sound made before the jump would play after it: throw it away.
+        self.bus.apu.take_samples();
+        self.last_state_unused = s.unused();
+        Ok(())
+    }
+}
+
+impl Save for Snes {
+    fn state(&mut self, s: &mut State) {
+        s.sub("cpu", &mut self.cpu);
+        s.sub("bus", &mut self.bus);
     }
 }

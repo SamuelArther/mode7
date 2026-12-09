@@ -1207,3 +1207,33 @@ mod tests {
         assert!((680..=800).contains(&modulated), "modulated {modulated}");
     }
 }
+
+// Save states (src/state.rs). The envelope mode is saved as a number 0-3.
+impl crate::state::Value for EnvMode {
+    fn put(&self, out: &mut Vec<u8>) { out.push(*self as u8); }
+    fn take(&mut self, input: &mut &[u8]) -> Option<()> {
+        let mut n = 0u8;
+        crate::state::Value::take(&mut n, input)?;
+        *self = [EnvMode::Release, EnvMode::Attack, EnvMode::Decay, EnvMode::Sustain].get(n as usize).copied()?;
+        Some(())
+    }
+}
+
+impl crate::state::Save for Voice {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, buf, buf_pos, interp_pos, brr_addr, brr_offset, kon_delay, env_mode, env, hidden_env, envx_out);
+    }
+}
+
+// Every value the DSP has, including the in-between ones ("t_...") it carries from one
+// step to the next. (Not `output`: that's sound already on its way to the speakers.)
+impl crate::state::Save for Dsp {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, regs, step, counter, every_other_sample, kon_latch, kon, noise,
+            echo_hist, echo_hist_pos, echo_offset, echo_length,
+            t_dir, t_srcn, t_dir_addr, t_brr_next_addr, t_adsr1, t_pitch, t_brr_header, t_brr_byte,
+            t_output, t_looped, t_pmon, t_non, t_eon, t_koff, t_esa, t_echo_flags, t_echo_ptr,
+            main_out, echo_out, echo_in, endx_buf, envx_buf, outx_buf);
+        s.subs("voice", &mut self.voices);
+    }
+}

@@ -248,6 +248,59 @@ impl PadScript {
     }
 }
 
+/// Pretend presses of the emulator's own keys, for testing without a person:
+/// MODE7_KEYS="f5@100,f9@200,tab@300-400" presses F5 on frame 100, F9 on frame 200, and
+/// holds Tab from frame 300 to 400. The frame numbers count frames the game has run.
+struct KeyScript {
+    /// (key, first frame, last frame)
+    presses: Vec<(Key, u64, u64)>,
+    /// how many presses have been sent already (they're in frame order)
+    sent: usize,
+}
+
+impl KeyScript {
+    fn parse(s: &str) -> Result<KeyScript, String> {
+        let mut presses = Vec::new();
+        for item in s.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+            let bad = || format!("MODE7_KEYS: can't understand \"{item}\" (try f5@100 or tab@300-400)");
+            let (name, when) = item.split_once('@').ok_or_else(bad)?;
+            let name = name.to_ascii_lowercase();
+            let key = match name.as_str() {
+                "tab" => Key::Tab,
+                "backspace" => Key::Backspace,
+                "esc" | "escape" => Key::Escape,
+                n if n.len() == 1 && n.chars().all(|c| c.is_ascii_alphanumeric()) => Key::Char(n.chars().next().unwrap().to_ascii_uppercase()),
+                n => match n.strip_prefix('f').and_then(|d| d.parse::<u8>().ok()) {
+                    Some(d) if (1..=12).contains(&d) => Key::F(d),
+                    _ => return Err(bad()),
+                },
+            };
+            let (first, last) = match when.split_once('-') {
+                Some((a, b)) => (a.parse().map_err(|_| bad())?, b.parse().map_err(|_| bad())?),
+                None => { let a: u64 = when.parse().map_err(|_| bad())?; (a, a) }
+            };
+            presses.push((key, first, last));
+        }
+        presses.sort_by_key(|p| p.1);
+        Ok(KeyScript { presses, sent: 0 })
+    }
+
+    /// Key presses due by frame `n` that haven't been sent yet.
+    fn due(&mut self, n: u64, out: &mut Vec<Event>) {
+        while let Some(&(key, first, _)) = self.presses.get(self.sent) {
+            if first > n { break; }
+            out.push(Event::KeyDown { key, alt: false });
+            self.sent += 1;
+        }
+    }
+
+    /// Is this key held on frame `n`?
+    #[allow(dead_code)] // (Tab and rewind use it; they come next)
+    fn held(&self, key: Key, n: u64) -> bool {
+        self.presses.iter().any(|&(k, first, last)| k == key && (first..=last).contains(&n))
+    }
+}
+
 // ======================================================================================
 // The picture
 // ======================================================================================
@@ -310,8 +363,7 @@ struct SramSaver {
 /// Where battery saves go: ~/.mode7/saves, or MODE7_SAVE_DIR if that's set (for testing).
 fn save_dir() -> PathBuf {
     if let Some(d) = std::env::var_os("MODE7_SAVE_DIR").filter(|d| !d.is_empty()) { return d.into(); }
-    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_else(|| ".".into());
-    PathBuf::from(home).join(".mode7").join("saves")
+    mode7_home().join("saves")
 }
 
 impl SramSaver {
@@ -368,9 +420,48 @@ impl SramSaver {
 /// is still there.
 fn write_file_safely(path: &Path, data: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent() { std::fs::create_dir_all(dir)?; }
-    let tmp = path.with_extension("srm.tmp");
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
     std::fs::write(&tmp, data)?;
     std::fs::rename(&tmp, path)
+}
+
+// ======================================================================================
+// Save states: F5 saves the exact moment, F9 jumps back to it (src/state.rs)
+// ======================================================================================
+
+/// Where save states go: ~/.mode7/states, or MODE7_STATE_DIR if that's set (for testing).
+/// One per game: `<game>.m7s`.
+fn state_dir() -> PathBuf {
+    if let Some(d) = std::env::var_os("MODE7_STATE_DIR").filter(|d| !d.is_empty()) { return d.into(); }
+    mode7_home().join("states")
+}
+
+/// ~/.mode7, where Mode7 keeps everything it saves.
+fn mode7_home() -> PathBuf {
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).unwrap_or_else(|| ".".into());
+    PathBuf::from(home).join(".mode7")
+}
+
+/// F5: save the state to the game's file.
+fn save_state_file(snes: &mut Snes, path: &Path) {
+    let data = snes.save_state();
+    match write_file_safely(path, &data) {
+        Ok(()) => println!("[mode7] saved state ({} KB) to {}", data.len() / 1024, path.display()),
+        Err(e) => eprintln!("[mode7] couldn't save the state to {}: {e}", path.display()),
+    }
+}
+
+/// F9: load the game's state file (if there is one).
+fn load_state_file(snes: &mut Snes, path: &Path) {
+    match std::fs::read(path) {
+        Ok(data) => match snes.load_state(&data) {
+            Ok(()) => println!("[mode7] loaded state from {}", path.display()),
+            Err(e) => eprintln!("[mode7] couldn't load {}: {e}", path.display()),
+        },
+        Err(_) => println!("[mode7] no saved state yet for this game (press F5 to make one)"),
+    }
 }
 
 // ======================================================================================
@@ -523,6 +614,13 @@ pub fn play(args: &[String]) {
         },
         Err(_) => None,
     };
+    let keys = match std::env::var("MODE7_KEYS") {
+        Ok(s) => match KeyScript::parse(&s) {
+            Ok(k) => Some(k),
+            Err(e) => { eprintln!("{e}"); std::process::exit(2); }
+        },
+        Err(_) => None,
+    };
     let saver = SramSaver::new(&rom, &mut cart);
     let name = rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let title = format!("Mode7 - {name}");
@@ -532,7 +630,8 @@ pub fn play(args: &[String]) {
         Ok(p) => p,
         Err(e) => { eprintln!("couldn't open a window: {e}"); std::process::exit(1); }
     };
-    run(&mut *p, Snes::new(cart), saver, script, &o, &title);
+    let state_path = state_dir().join(format!("{name}.m7s"));
+    run(&mut *p, Snes::new(cart), saver, Scripts { pad: script, keys }, &o, &title, &state_path);
 }
 
 #[cfg(windows)]
@@ -544,6 +643,12 @@ fn new_platform(_title: &str, _hidden: bool) -> Result<Box<dyn Platform>, String
     Err("there's no window/sound backend for this OS yet (macOS and Linux are planned)".into())
 }
 
+/// The pretend controller and keyboard (for testing without a person).
+struct Scripts {
+    pad: Option<PadScript>,
+    keys: Option<KeyScript>,
+}
+
 /// The main loop.
 ///
 /// Pacing (when to run the next frame):
@@ -552,7 +657,7 @@ fn new_platform(_title: &str, _hidden: bool) -> Result<Box<dyn Platform>, String
 ///     smooth; the tiny speed difference (60.0 vs 60.0988) is soaked up by the sound.
 ///   - On any other screen (like a 165 Hz laptop) we run frames by the real SNES clock
 ///     and show each new one at the next refresh.
-fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, script: Option<PadScript>, o: &Options, title: &str) {
+fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, mut scripts: Scripts, o: &Options, title: &str, state_path: &Path) {
     let fps = if snes.bus.timing.pal { PAL_FPS } else { NTSC_FPS };
     let frame_secs = 1.0 / fps;
     let mut frame = Frame { pixels: Vec::new(), width: 0, height: 0, aspect: 4.0 / 3.0 };
@@ -583,6 +688,7 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, script: Optio
     'main: loop {
         events.clear();
         p.poll(&mut events);
+        if let Some(k) = &mut scripts.keys { k.due(emulated + 1, &mut events); }
         for e in &events {
             match *e {
                 Event::Quit | Event::KeyDown { key: Key::Escape, .. } => break 'main,
@@ -592,8 +698,8 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, script: Optio
                     snes.reset();
                     println!("[mode7] reset");
                 }
-                // F5 / F9: save states will go here (not built yet)
-                Event::KeyDown { key: Key::F(5), .. } | Event::KeyDown { key: Key::F(9), .. } => {}
+                Event::KeyDown { key: Key::F(5), .. } => save_state_file(&mut snes, state_path),
+                Event::KeyDown { key: Key::F(9), .. } => load_state_file(&mut snes, state_path),
                 _ => {}
             }
         }
@@ -613,7 +719,7 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, script: Optio
 
         for _ in 0..due {
             let mut held = read_input(p, &mut pads);
-            if let Some(s) = &script {
+            if let Some(s) = &scripts.pad {
                 for (h, s) in held.iter_mut().zip(s.held(emulated + 1)) { *h = no_opposites(*h | s); }
             }
             snes.bus.joy.buttons[..2].copy_from_slice(&held);
@@ -733,6 +839,20 @@ mod tests {
         assert_eq!(s.held(710), [snes_pad::A, 0]);
         assert_eq!(s.held(5), [0, snes_pad::LEFT]);
         assert!(PadScript::parse("jump@5").is_err());
+    }
+
+    #[test]
+    fn key_script() {
+        let mut k = KeyScript::parse("f9@200, f5@100, tab@300-310").unwrap();
+        let mut ev = Vec::new();
+        k.due(99, &mut ev);
+        assert!(ev.is_empty());
+        k.due(150, &mut ev);
+        assert_eq!(ev, vec![Event::KeyDown { key: Key::F(5), alt: false }]);
+        k.due(150, &mut ev);
+        assert_eq!(ev.len(), 1, "each press is sent once");
+        assert!(k.held(Key::Tab, 305) && !k.held(Key::Tab, 311));
+        assert!(KeyScript::parse("f13@5").is_err());
     }
 
     #[test]

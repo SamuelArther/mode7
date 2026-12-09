@@ -37,8 +37,14 @@ A second controller plays as player 2. **Esc** quits, **F2** is the reset button
 switches fullscreen. Battery saves go in `~/.mode7/saves/<game>.srm`, saved about a second after
 the game writes them (and when you quit).
 
+**F5** makes a save state (a snapshot of the exact moment, kept in `~/.mode7/states/<game>.m7s`,
+one per game) and **F9** jumps back to it. A state has everything in it: both CPUs, the picture
+chip, the sound chip, and the cartridge's extra chip. The promise: a save state made by any Mode7
+version keeps loading in every later version.
+
 Testing without a window: `mode7 play game.sfc --hidden --frames 600 --dump 300,600 --wav out.wav --stats`,
-and `MODE7_PAD=start@400,b@460` presses buttons on those frames.
+and `MODE7_PAD=start@400,b@460` presses buttons on those frames. `MODE7_KEYS=f5@500,f9@900` presses
+Mode7's own keys the same way.
 
 ## Cartridge chips
 

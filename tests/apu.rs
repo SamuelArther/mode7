@@ -328,3 +328,25 @@ fn rom_uploads_sound_program_through_ports() {
     assert!(start < 0.2, "sound started late: {start} s");
     check_scale(&samples, start);
 }
+
+/// Makes the files tests/save_states.rs keeps forever: our sound test cartridge, and a
+/// save state of it from save state version 1, 90 frames in (the music is playing).
+/// Only run by hand (`cargo test --release --test apu -- --ignored`), and only if they
+/// aren't there yet: once made, the state must never change.
+#[test]
+#[ignore]
+fn make_save_state_fixture() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/states");
+    std::fs::create_dir_all(&dir).unwrap();
+    let rom_path = dir.join("sound-test.rom");
+    let state_path = dir.join("v1.m7s");
+    if rom_path.exists() || state_path.exists() {
+        println!("already made; not touching them");
+        return;
+    }
+    let rom = make_rom();
+    std::fs::write(&rom_path, &rom).unwrap();
+    let mut snes = Snes::new(Cart::from_bytes(rom).unwrap());
+    for _ in 0..90 { snes.run_frame(); }
+    std::fs::write(&state_path, snes.save_state()).unwrap();
+}

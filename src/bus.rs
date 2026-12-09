@@ -476,3 +476,18 @@ mod tests {
         assert_eq!(bus.b_bus_log, vec![(0x18, 0x10), (0x19, 0x11), (0x18, 0x12), (0x19, 0x13)]);
     }
 }
+
+// Save states (src/state.rs): everything on the CPU's bus.
+impl crate::state::Save for Bus {
+    fn state(&mut self, s: &mut crate::state::State) {
+        crate::save_fields!(s, self, wram, wram_port_addr, mdr, master_clock, nmitimen, wrio, htime, vtime,
+            fast_rom, hdma_enable, nmi_flag, irq_flag, in_vblank);
+        s.sub("cart", &mut self.cart);
+        s.sub("alu", &mut self.alu);
+        s.subs("dma", &mut self.dma);
+        s.sub("timing", &mut self.timing);
+        s.sub("ppu", &mut self.ppu);
+        s.sub("joy", &mut self.joy);
+        s.sub("apu", &mut self.apu);
+    }
+}
