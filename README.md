@@ -1,5 +1,7 @@
 # Mode7
 
+> Part of **[fROM0](https://github.com/SamuelArther/fROM0)**, Samuel's family of from-scratch emulators: every console, built from zero. Website: https://samuelarther.github.io/fROM0/ · Status: **Beta** (playable, still closing its last gaps)
+
 A from-scratch Super Nintendo emulator by Samuel. Part of the same family as
 [Sprite0](https://github.com/SamuelArther/Sprite0), the NES emulator.
 
@@ -158,6 +160,16 @@ Named after the SNES's famous **Mode 7** graphics mode, the rotating and scaling
 | SPC700 + DSP | The separate sound computer and its 8-voice sound chip |
 | Cartridges | LoROM, HiROM, and special chips: Super FX, DSP-1/2/3/4, SA-1, ST010/ST011, ST018, CX4 |
 
+## How it's made
+
+**Samuel is the author.** fROM0 and everything in it are his ideas: which consoles to build and in what order, the rules (every accuracy test must pass, a clean-room BIOS, no ROMs in the repo, sharp pixels, own-view netplay), the features, and the design. He reviews the results and catches the bugs.
+
+The code is written with **[Claude Code](https://claude.com/claude-code)** (AI coding agents) working under his rules. A change only lands when the full test suite passes in a clean copy of the code. For the whole mission, see the **[fROM0 README](https://github.com/SamuelArther/fROM0#readme)**.
+
 ## License
 
 Not decided yet.
+
+---
+
+© fROM0, Samuel Arther 2026
