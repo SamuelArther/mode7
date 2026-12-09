@@ -34,13 +34,23 @@ const NEEDS_OTHER_HARDWARE: &[(&str, &str)] = &[
     ("/MonsterFarmJump/", "screenshot is from gameplay (needs controller input)"),
 ];
 
-/// Known reasons a ROM doesn't match, printed next to the result.
+/// What we know about the ROMs that still don't match (printed next to the result).
 const NOTES: &[(&str, &str)] = &[
-    ("LZ77WRAMGFX.sfc", "the .png is the original picture, not a screenshot (more colors than the ROM has)"),
-    ("InterlaceMoogle.sfc", "the .png is the original picture, not a screenshot (more colors than the ROM has)"),
-    ("InterlaceFont.sfc", "the screenshot's text sits 9 half-lines lower than every other interlace test"),
-    ("256x192PlotPixel.sfc", "the screenshot's picture starts 2 lines higher than the PlotLine/FillPoly 192 ones, which run the same CPU code"),
+    // The first line of text matches the screenshot exactly 9 half-lines lower, but the
+    // screenshot's text lines are also 1 half-line further apart than ours.
+    ("InterlaceFont.sfc", "screenshot text is 9 half-lines lower and its lines are spaced 1 half-line wider"),
+    // The CPU code DMAs the picture on channels 0 AND 1 while channel 1 is also the HDMA
+    // channel. The screenshot shows the screen switched on 2 lines early: on the real SNES
+    // channel 0's DMA ended just before line 17's HDMA, so channel 1's DMA wrote a few bytes
+    // to INIDISP first. Ours ends about 100 master cycles later (HDMA-during-DMA timing).
+    ("256x192PlotPixel.sfc", "rows 17-18: DMA-with-HDMA timing on line 17 is about 100 cycles late"),
 ];
+
+/// "Screenshots" that are really the original picture the demo was made from, not a
+/// capture of the SNES. That's checked, not just believed: the .png must have more than
+/// 256 colors while our picture has no more than 256. These ROMs show a 256-color palette
+/// with no color mixing, so a real capture can't have more; the ROM is then skipped.
+const NOT_SCREENSHOTS: &[&str] = &["LZ77WRAMGFX.sfc", "InterlaceMoogle.sfc"];
 
 /// Some demos need a button held to reach the screen in their screenshot.
 /// (ROM name, controller 1 buttons held the whole time.)
@@ -166,6 +176,11 @@ fn count_differences(ours: &png::Image, reference: &png::Image) -> (usize, usize
     (total - same, total)
 }
 
+/// How many different colors a picture has.
+fn color_count(img: &png::Image) -> usize {
+    img.rgb.chunks(3).collect::<std::collections::HashSet<_>>().len()
+}
+
 struct Outcome {
     name: String,
     status: &'static str,
@@ -214,13 +229,16 @@ fn run_one(rom: &Path, root: &Path, out_dir: &Path) -> Outcome {
     let (diff, total, frame) = best;
     if diff == 0 {
         Outcome { name, status: "PASS", detail: format!("matches at frame {frame}") }
+    } else if NOT_SCREENSHOTS.iter().any(|n| name.ends_with(n)) && color_count(&reference) > 256 && color_count(&img) <= 256 {
+        let why = format!("the .png has {} colors but this ROM's picture has {} (it shows its 256-color palette with no color mixing), so the .png is the original art, not a screenshot", color_count(&reference), color_count(&img));
+        Outcome { name, status: "SKIP", detail: why }
     } else {
+        let note = NOTES.iter().find(|(n, _)| name.ends_with(n)).map_or(String::new(), |(_, why)| format!(" [{why}]"));
         let size_note = if (img.width, img.height) != (reference.width, reference.height) {
             format!(" (ours {}x{}, screenshot {}x{})", img.width, img.height, reference.width, reference.height)
         } else {
             String::new()
         };
-        let note = NOTES.iter().find(|(n, _)| name.ends_with(n)).map_or(String::new(), |(_, why)| format!(" [{why}]"));
         Outcome {
             name,
             status: "FAIL",

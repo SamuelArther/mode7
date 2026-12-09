@@ -146,7 +146,15 @@ impl Bus {
             dma_byte_busy: false,
             hdma_init_waiting: false,
             hdma_line_waiting: false,
-            apu: { let mut apu = Apu::new(); apu.set_pal(pal); apu },
+            apu: {
+                let mut apu = Apu::new();
+                apu.set_pal(pal);
+                // Nintendo's own boot ROM, if you have a copy: ~/.mode7/firmware/spc700.rom.
+                // Without it, our own boot program does the same job.
+                let ipl = std::fs::read(crate::cart::firmware_dir().join("spc700.rom")).ok();
+                if let Some(rom) = ipl.and_then(|b| <[u8; 64]>::try_from(b.as_slice()).ok()) { apu.use_boot_rom(rom); }
+                apu
+            },
             log_b_bus: false,
             b_bus_log: Vec::new(),
         }

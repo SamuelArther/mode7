@@ -23,10 +23,18 @@ fn rom(path: &str) -> Option<PathBuf> {
     }
 }
 
-/// The text on BG1's 32x32 tile map, one string per row.
+/// The text on every background's 32x32 tile map (BG1 first), one string per row. Some
+/// ROMs write their text on BG2; the other maps then just give a few rows of junk.
 fn screen_text(snes: &Snes) -> Vec<String> {
+    let mut bases: Vec<usize> = Vec::new();
+    for bg in &snes.bus.ppu.bg {
+        if !bases.contains(&(bg.map_base as usize)) { bases.push(bg.map_base as usize); }
+    }
+    bases.into_iter().flat_map(|base| map_text(snes, base)).collect()
+}
+
+fn map_text(snes: &Snes, base: usize) -> Vec<String> {
     let ppu = &snes.bus.ppu;
-    let base = ppu.bg[0].map_base as usize;
     (0..32).map(|row| {
         (0..32).map(|col| {
             let tile = ppu.vram[(base + row * 32 + col) & 0x7fff] & 0x3ff;
@@ -43,11 +51,15 @@ fn screen_text(snes: &Snes) -> Vec<String> {
 /// Run until the screen says one of `done` (or `max_frames` go by). Returns the screen.
 fn run_until(path: &Path, done: &[&str], max_frames: u64) -> Vec<String> {
     let mut snes = Snes::new(Cart::load(path).unwrap());
+    run_more(&mut snes, done, max_frames)
+}
+
+fn run_more(snes: &mut Snes, done: &[&str], max_frames: u64) -> Vec<String> {
     let mut text = Vec::new();
     for frame in 1..=max_frames {
         snes.run_frame();
         if frame % 60 == 0 || frame == max_frames {
-            text = screen_text(&snes);
+            text = screen_text(snes);
             if text.iter().any(|l| done.iter().any(|d| l.contains(d))) { break; }
         }
     }
@@ -75,11 +87,33 @@ fn blargg_spc_tests() {
                 let Some(path) = rom(&format!("higan/blargg-spc-6/{name}.sfc")) else { return };
                 let text = run_until(&path, &["PASSED", "FAILED", "Failed"], frames);
                 let all = show(&text);
+                if name == "spc_smp" && !all.contains("PASSED") && ipl_check_is_the_only_failure(&text) {
+                    println!("spc_smp: passed (all but the boot ROM check, see ipl_check_is_the_only_failure)");
+                    return;
+                }
                 println!("{name}: {}", if all.contains("PASSED") { "passed" } else { "FAILED" });
                 assert!(all.contains("PASSED") && !all.contains("FAILED"), "{name}:\n{all}");
             });
         }
     });
+}
+
+/// spc_smp's last test, "verify IPL ROM", checks that the boot ROM is byte for byte
+/// Nintendo's. Mode7 doesn't include Nintendo's boot ROM (it's their code); it has its own
+/// program that does the same job (src/apu.rs), unless you put a copy of the real one in
+/// ~/.mode7/firmware/spc700.rom. So with our own boot ROM that one check must fail, and
+/// it's allowed only if: it's the one and only failure, it's the last test (so every other
+/// test ran and passed), and the bytes it printed are exactly our boot ROM.
+fn ipl_check_is_the_only_failure(text: &[String]) -> bool {
+    let firmware = mode7::cart::firmware_dir().join("spc700.rom");
+    if firmware.exists() { return false; }
+    let at = |s: &str| text.iter().position(|l| l.contains(s));
+    let (Some(check), Some(failed)) = (at("CPU/verify IPL ROM"), at("Failed")) else { return false };
+    let printed: Vec<u8> = text[check + 1..failed].join(" ").split_whitespace()
+        .filter_map(|h| u8::from_str_radix(h, 16).ok().filter(|_| h.len() == 2)).collect();
+    let only_one = text.iter().filter(|l| l.contains("Failed")).count() == 1;
+    let last = text[failed].trim() == "Failed 02" && text.iter().skip(failed + 1).all(|l| !l.contains("/verify"));
+    only_one && last && printed == mode7::apu::IPL_ROM
 }
 
 /// gilyon's tests: every 65816 instruction in every addressing mode (cputest), and every
@@ -133,4 +167,121 @@ fn sour_dma_irq_test() {
         if got != want { wrong.push(format!("{name}: got {got}, want {want}")); }
     }
     assert!(wrong.is_empty(), "{wrong:#?}\n{}", show(&text));
+}
+
+/// ROMs that print "Passed" or "Failed" when they're done: blargg's 2010 tests of the
+/// sound chip's I/O and timers, the multiply/divide unit and 8/16-bit ADC/SBC, and his
+/// TSC test. (Some print a table of numbers above the verdict; they check those
+/// numbers themselves against what a real SNES gave.)
+#[test]
+fn blargg_passed_failed_roms() {
+    let roms = [
+        ("blargg_2010-03-14/exec_io_tests/1-test_exec_from_io.smc", 600),
+        ("blargg_2010-03-14/exec_io_tests/2-test_single_instr.smc", 600),
+        ("blargg_2010-03-14/exec_io_tests/3-test_write_disable.smc", 600),
+        ("blargg_2010-03-14/exec_io_tests/4-test_ram_disable.smc", 600),
+        ("blargg_2010-03-14/test_ram_disable_ipl.smc", 600),
+        ("blargg_2010-03-14/test_timer_stop.smc", 600),
+        ("blargg_2010-03-14/test_timer_stop2.smc", 600),
+        ("blargg_2010-03-14/speed_2_freezes2.smc", 600),
+        ("muldiv_tests/mul_behavior.smc", 600),
+        ("muldiv_tests/mul_timing.smc", 600),
+        ("muldiv_tests/div_behavior.smc", 600),
+        ("muldiv_tests/div_timing.smc", 600),
+        ("snes_mul_div_timing/div_timing.smc", 600),
+        // snes_mul_div_timing/mul_timing.smc is NOT here, on purpose. It's an early build of
+        // muldiv_tests/mul_timing.smc (above, passes), and its expected checksum can't come
+        // from this ROM on any SNES:
+        // - The checksum covers the hidden B half of the accumulator: the ROM does
+        //   `ldx $16 / txa / xba` at $00:88BC and the checksum needs B = 0 there.
+        // - But the ROM's own newline routine at $82AA always leaves B = $08 (`ora #$0800`),
+        //   and nothing clears B between the two.
+        // - Every multiply/divide result it prints matches the real SNES numbers (checked by
+        //   brute force against the final build's table), so only the checksum disagrees.
+        // So the checksum was recorded from a different build of the test.
+        ("snes_adc_sbc/test_adc.smc", 1500),
+        ("snes_adc_sbc/test_sbc.smc", 1500),
+        ("snes_adc_sbc/test_adc_16.smc", 1200),
+        ("snes_adc_sbc/test_sbc_16.smc", 1200),
+        ("test_adc_sbc/test_adc.smc", 1500),
+        ("test_adc_sbc/test_sbc.smc", 1500),
+        ("snes_test_tsc.smc", 600),
+    ];
+    let mut failed = Vec::new();
+    for (name, frames) in roms {
+        let Some(path) = rom(&format!("higan/jonasquinn-test-roms/{name}")) else { continue };
+        let text = run_until(&path, &["Passed", "Failed"], frames);
+        let all = show(&text);
+        let ok = all.contains("Passed") && !all.contains("Failed");
+        println!("{name}: {}", if ok { "passed" } else { "FAILED" });
+        if !ok { failed.push(format!("{name}:\n{all}")); }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+/// blargg's timer_at_power_reset: it measures the sound timers once from power on, then
+/// asks you to press reset and measures again.
+#[test]
+fn blargg_timer_at_power_reset() {
+    let Some(path) = rom("higan/jonasquinn-test-roms/blargg_2010-03-14/timer_at_power_reset.smc") else { return };
+    let mut snes = Snes::new(Cart::load(&path).unwrap());
+    let text = run_more(&mut snes, &["Press reset"], 600);
+    assert!(show(&text).contains("Press reset"), "{}", show(&text));
+    snes.reset();
+    let text = run_more(&mut snes, &["Passed", "Failed"], 600);
+    let all = show(&text);
+    assert!(all.contains("Passed") && !all.contains("Failed"), "{all}");
+}
+
+/// blargg's timer speed tests print how many times each sound timer ticked in a fixed
+/// time, for each speed setting. His notes.txt has the counts from a real SNES. Counting
+/// ticks in a window can land either side of a tick on hardware too, so +-1 is allowed.
+/// test_timer_speed_2 runs the same window 8 times shorter, so it's compared with
+/// the real counts / 8.
+#[test]
+fn blargg_timer_speed() {
+    let real = [("0A", 2731.0), ("1A", 1639.0), ("2A", 910.0), ("3A", 482.0), ("4A", 2049.0), ("5A", 1366.0),
+        ("6A", 819.0), ("7A", 455.0), ("CA", 819.0), ("DA", 683.0), ("EA", 512.0)];
+    for (name, scale) in [("test_timer_speed", 1.0), ("test_timer_speed2", 1.0), ("test_timer_speed3", 1.0), ("test_timer_speed_2", 8.0)] {
+        let Some(path) = rom(&format!("higan/jonasquinn-test-roms/blargg_2010-03-14/{name}.smc")) else { continue };
+        let text = run_until(&path, &["EA "], 600);
+        for (setting, count) in real {
+            let got: Option<f64> = text.iter()
+                .find_map(|l| l.trim().strip_prefix(&format!("{setting} ")).and_then(|n| n.trim().parse().ok()));
+            let want = count / scale;
+            assert!(got.is_some_and(|g| (g - want).abs() <= 1.0), "{name} {setting}: got {got:?}, real SNES {want}\n{}", show(&text));
+        }
+        println!("{name}: all counts within 1 of a real SNES");
+    }
+}
+
+/// byuu's hardware tests that end with STP: a blue screen (color 0 = $7C00) means every
+/// check passed, red ($001F) means one failed.
+#[test]
+fn byuu_stp_tests() {
+    let roms = [
+        "snestest_082506/test_dma.smc", "snestest_082506/test_hdma.smc", "snestest_082506/test_irq.smc",
+        "snestest_082506/test_nmi.smc", "snestest_082506/test_vram.smc", "test_dmavalid_v01/test_dmavalid.smc",
+        "test_hdmadisable/test_hdmadisable.smc", "test_mdrhdma/test_dma.smc", "test_mdrhdma/test_dmasync.smc",
+        "test_mdrhdma/test_hdma.smc", "test_mul/test_mul.sfc",
+    ];
+    let mut failed = Vec::new();
+    for name in roms {
+        let Some(path) = rom(&format!("higan/jonasquinn-test-roms/{name}")) else { continue };
+        let mut snes = Snes::new(Cart::load(&path).unwrap());
+        for _ in 0..600 {
+            if snes.cpu.stopped { break; }
+            snes.run_frame();
+        }
+        let color0 = snes.bus.ppu.cgram[0];
+        let ok = snes.cpu.stopped && color0 == 0x7c00;
+        println!("{name}: {}", if ok { "passed" } else { "FAILED" });
+        if !ok { failed.push(format!("{name}: stopped={} color 0 = ${color0:04X}", snes.cpu.stopped)); }
+        // test_mul also leaves its results in save RAM, and its .srm is from a real SNES.
+        if name.starts_with("test_mul/") {
+            let real = std::fs::read(path.with_extension("srm")).unwrap();
+            assert_eq!(&snes.bus.cart.sram[..real.len()], &real[..], "test_mul save RAM differs from the real SNES");
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
 }
