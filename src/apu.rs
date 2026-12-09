@@ -15,18 +15,6 @@
 use crate::dsp::Dsp;
 use crate::spc700::{self, Spc700};
 
-/// The 64-byte boot ROM ("IPL") at $FFC0-$FFFF. The real one is Nintendo's, so this is our
-/// own program, written from the documented upload protocol (not from Nintendo's code):
-/// 1. Clear the zero page ($00-$EF) and set the stack to $01EF.
-/// 2. Say "I'm ready": $AA in port 0 and $BB in port 1.
-/// 3. Wait for the SNES to write $CC to port 0. Every "command" from the SNES looks the same:
-///    an address in ports 2-3, then a command in port 1, then a new value in port 0 (the
-///    "kick"). We read them all, then copy the kick back to port 0 to say "got it".
-///    Command 0 = jump to the address. Anything else = a block of bytes goes there.
-/// 4. A block: the SNES puts a byte in port 1, then the byte's number (0, 1, 2...) in port
-///    0, and waits for us to copy the number back. When port 0 changes to anything that
-///    isn't the next number, that's a new command (step 3 again).
-/// The program sits exactly in 64 bytes, with the reset address $FFC0 in the last two.
 /// The real boot ROM from a firmware folder (`spc700.rom`, exactly 64 bytes), if it's
 /// there. Mode7 uses it instead of its own whenever it finds one.
 pub fn boot_rom_in(dir: &std::path::Path) -> Option<[u8; 64]> {
@@ -34,43 +22,8 @@ pub fn boot_rom_in(dir: &std::path::Path) -> Option<[u8; 64]> {
     <[u8; 64]>::try_from(bytes.as_slice()).ok()
 }
 
-#[rustfmt::skip]
-pub static IPL_ROM: [u8; 64] = [
-    0xcd, 0xef,             // FFC0       mov x,#$ef       stack at $01EF,
-    0xbd,                   // FFC2       mov sp,x
-    0xe8, 0x00,             // FFC3       mov a,#0         and clear $EF down to $00
-    0xc6,                   // FFC5 clear mov (x),a
-    0x1d,                   // FFC6       dec x
-    0xd0, 0xfc,             // FFC7       bne clear
-    0xc6,                   // FFC9       mov (x),a        ($00 too)
-    0x8f, 0xaa, 0xf4,       // FFCA       mov $f4,#$aa     "ready"
-    0x8f, 0xbb, 0xf5,       // FFCD       mov $f5,#$bb
-    0x78, 0xcc, 0xf4,       // FFD0 start cmp $f4,#$cc     wait for the first kick
-    0xd0, 0xfb,             // FFD3       bne start
-    0xba, 0xf6,             // FFD5 cmd   movw ya,$f6      the address...
-    0xda, 0x00,             // FFD7       movw $00,ya      ...goes in $00-$01
-    0xe4, 0xf4,             // FFD9       mov a,$f4        the kick
-    0xf8, 0xf5,             // FFDB       mov x,$f5        the command (zero flag: is it 0?)
-    0xc4, 0xf4,             // FFDD       mov $f4,a        "got it" (doesn't touch the flags)
-    0xd0, 0x03,             // FFDF       bne block
-    0x1f, 0x00, 0x00,       // FFE1       jmp [$0000+x]    command 0 (so x = 0): jump there
-    0x5d,                   // FFE4 block mov x,a          x = what port 0 says now
-    0x8d, 0x00,             // FFE5       mov y,#0         y = the next byte's number
-    0x3e, 0xf4,             // FFE7 wait  cmp x,$f4        nothing new yet?
-    0xf0, 0xfc,             // FFE9       beq wait
-    0x7e, 0xf4,             // FFEB       cmp y,$f4        not the next number: a new command
-    0xd0, 0xe6,             // FFED       bne cmd
-    0xe4, 0xf5,             // FFEF       mov a,$f5        the byte...
-    0xd7, 0x00,             // FFF1       mov [$00]+y,a    ...stored at address + number
-    0xdd,                   // FFF3       mov a,y
-    0xc4, 0xf4,             // FFF4       mov $f4,a        "got it"
-    0x5d,                   // FFF6       mov x,a
-    0xfc,                   // FFF7       inc y
-    0xd0, 0xed,             // FFF8       bne wait
-    0xab, 0x01,             // FFFA       inc $01          every 256 bytes, move the address up
-    0x2f, 0xe9,             // FFFC       bra wait
-    0xc0, 0xff,             // FFFE       reset address: $FFC0
-];
+// The boot ROM lives in src/ipl.rs (written clean-room from IPL-SPEC.md).
+pub use crate::ipl::IPL_ROM;
 
 /// SPC700 cycles per SNES master clock cycle, as a fraction (top, bottom): the APU's
 /// clock over the master clock.
@@ -569,7 +522,7 @@ mod tests {
     fn ipl_rom_can_be_switched_off() {
         let mut apu = Apu::new();
         apu.bus.ram[0xffc0] = 0x12;
-        assert_eq!(apu.bus.peek(0xffc0), 0xcd, "the boot ROM is on at power up");
+        assert_eq!(apu.bus.peek(0xffc0), IPL_ROM[0], "the boot ROM is on at power up");
         apu.bus.write(0xf1, 0x00);
         assert_eq!(apu.bus.peek(0xffc0), 0x12, "and the RAM under it shows when it's off");
         apu.bus.write(0xffc1, 0x34);

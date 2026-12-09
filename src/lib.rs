@@ -12,6 +12,7 @@ pub mod cx4;
 pub mod disasm;
 pub mod dma;
 pub mod dsp;
+pub mod ipl;
 pub mod joypad;
 pub mod msu1;
 pub mod ownview;

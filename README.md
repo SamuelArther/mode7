@@ -91,6 +91,7 @@ finds them. The XBand modem's keyboard is in as well (for test ROMs; there's no 
 
 The sound computer's tiny 64-byte start-up program (the IPL) is built in: Mode7 has its own, written from
 scratch. If you put the real one in the firmware folder as `spc700.rom`, Mode7 uses that instead.
+How the built-in one was written (clean-room, from a behavior-only spec): [CLEANROOM.md](CLEANROOM.md).
 
 ## Netplay own view
 
