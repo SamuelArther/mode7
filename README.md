@@ -23,6 +23,8 @@ A from-scratch Super Nintendo emulator by Samuel. Part of the same family as
 
 ## Playing
 
+**Download the beta:** ready-to-run builds (no Rust needed) are on the [Releases page](https://github.com/SamuelArther/mode7/releases). Windows has the full emulator; the Linux build runs headless for now.
+
 ```
 mode7 play game.sfc
 mode7                          # no game named: pick one from a list of your games
