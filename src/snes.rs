@@ -179,10 +179,11 @@ mod tests {
 
     /// The CPU looks at the IRQ wire just before an instruction's last cycle. A NOP is an
     /// 8-cycle opcode read then a 6-cycle idle cycle; starting at h=1000 the idle cycle
-    /// starts at 1008. An H-IRQ at 1006 is in time; one at 1010 waits for the next NOP.
+    /// starts at 1008. The CPU sees the IRQ 4 cycles after the flag goes up, so a flag at
+    /// 1002 (HTIME 247) is in time, and one at 1006 (HTIME 248) waits for the next NOP.
     #[test]
     fn irqs_are_seen_just_before_the_last_cycle() {
-        for (htime, taken_after) in [(248u16, 0x8001u16), (249, 0x8002)] {
+        for (htime, taken_after) in [(247u16, 0x8001u16), (248, 0x8002)] {
             let mut s = nop_snes();
             s.cpu.p &= !crate::cpu::FLAG_I;
             s.cpu.irq_blocked = false;

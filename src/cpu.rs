@@ -441,12 +441,11 @@ impl Cpu {
         }
         if self.waiting {
             // WAI wakes up on any interrupt, even an IRQ that I=1 would block.
-            if self.nmi_pending || self.irq_line {
-                self.waiting = false;
-            } else {
-                bus.idle();
-                return;
-            }
+            // Waking up takes one more idle cycle before the interrupt starts (blargg's
+            // timer_at_power_reset only lines up with this).
+            if self.nmi_pending || self.irq_line { self.waiting = false; }
+            bus.idle();
+            return;
         }
         if self.nmi_pending {
             self.nmi_pending = false;
@@ -1184,10 +1183,13 @@ mod tests {
         assert!(cpu.waiting);
         for _ in 0..10 { cpu.step(&mut ram); }
         assert_eq!(cpu.pc, 0x8001, "still asleep");
-        // An IRQ while I=1 wakes it up without being taken.
+        // An IRQ while I=1 wakes it up without being taken. Waking up costs one cycle...
         cpu.irq_line = true;
         cpu.step(&mut ram);
         assert!(!cpu.waiting);
+        assert_eq!(cpu.pc, 0x8001, "the wake-up cycle");
+        // ...then it carries on with the next instruction.
+        cpu.step(&mut ram);
         assert_eq!(cpu.pc, 0x8002, "carried on with the next instruction");
     }
 

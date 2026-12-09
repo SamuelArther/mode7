@@ -41,7 +41,13 @@ impl Alu {
     /// and every time a bit is 1, add B (moved over to that bit's place) to the answer.
     /// The hardware keeps A in the low half of RDDIV and B in the high half, and shifts
     /// the whole thing right once per step, so after 8 steps only B is left in RDDIV.
+    ///
+    /// While a multiply is already going, writing WRMPYB only clears the product so far;
+    /// the multiply carries on with its old numbers and the value written is ignored.
+    /// (While a divide is going, it's ignored completely.) From blargg's mul_behavior.
     pub fn start_multiply(&mut self, b: u8) {
+        if self.multiply_steps_left > 0 { self.rdmpy = 0; return; }
+        if self.divide_steps_left > 0 { return; }
         self.rdmpy = 0;
         self.rddiv = (b as u16) << 8 | self.wrmpya as u16;
         self.shift = b as u32;
@@ -56,9 +62,15 @@ impl Alu {
     /// subtract it and write a 1 into the answer, otherwise write a 0.
     /// Dividing by zero never fails to "fit", so the answer is $FFFF and the remainder
     /// is the original number - the same thing real hardware gives.
+    ///
+    /// While a divide is already going, writing WRDIVB puts the latest WRDIV back into
+    /// RDMPY and carries on (the value written is ignored). From blargg's div_behavior.
     pub fn start_divide(&mut self, b: u8) {
+        if self.divide_steps_left > 0 { self.rdmpy = self.wrdiv; return; }
+        if self.multiply_steps_left > 0 { return; }
         self.rdmpy = self.wrdiv;
-        self.rddiv = 0;
+        // RDDIV isn't cleared: the old value gets shifted out as the new quotient's bits
+        // are shifted in (blargg's div_timing, from a real SNES).
         self.shift = (b as u32) << 16;
         self.divide_steps_left = 16;
         self.multiply_steps_left = 0;
@@ -154,6 +166,39 @@ mod tests {
                 assert_eq!((alu.rddiv, alu.rdmpy), ((n / d as u32) as u16, (n % d as u32) as u16), "{n}/{d}");
             }
         }
+    }
+
+    #[test]
+    fn writes_during_a_multiply_follow_blargg() {
+        // WRMPYB again mid-multiply: the product so far is wiped, the old numbers carry on.
+        let mut alu = multiply(0xff, 0xff);
+        for _ in 0..3 { alu.step(); }
+        alu.start_multiply(0x01);
+        assert_eq!(alu.rdmpy, 0);
+        for _ in 0..5 { alu.step(); }
+        assert!(!alu.busy());
+        assert_eq!(alu.rdmpy, 0xff00 - 0x7f8, "only the last 5 bits' worth: 0xF8 x 0xFF");
+        // WRDIVB mid-multiply is ignored.
+        let mut alu = multiply(3, 5);
+        alu.start_divide(1);
+        for _ in 0..8 { alu.step(); }
+        assert_eq!(alu.rdmpy, 15);
+    }
+
+    #[test]
+    fn writes_during_a_divide_follow_blargg() {
+        // WRDIVB again mid-divide puts WRDIV back into the remainder and carries on.
+        let mut alu = divide(1000, 10);
+        for _ in 0..5 { alu.step(); }
+        alu.wrdiv = 0x1234;
+        alu.start_divide(99);
+        assert_eq!(alu.rdmpy, 0x1234);
+        assert!(alu.busy());
+        // WRMPYB mid-divide is ignored.
+        let mut alu = divide(1000, 10);
+        alu.start_multiply(7);
+        for _ in 0..16 { alu.step(); }
+        assert_eq!((alu.rddiv, alu.rdmpy), (100, 0));
     }
 
     #[test]

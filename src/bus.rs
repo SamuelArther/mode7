@@ -25,6 +25,17 @@ use crate::timing::Timing;
 
 pub const WRAM_SIZE: usize = 0x20000;
 
+/// The CPU grabs the byte it reads 4 master cycles BEFORE the end of the read cycle, not
+/// at the very end. byuu's cycle-by-cycle trace of snestest (libclock_cycles.txt, recorded
+/// against a real SNES) only lines up with this: then his seek_frame loop lands exactly on
+/// line 0, dot 0, the same as his trace.
+const READ_BEFORE_END: u64 = 4;
+
+/// A new IRQ or NMI flag takes 4 master cycles to reach the CPU's interrupt check, and
+/// reading $4210/$4211 in those 4 cycles doesn't clear it yet. byuu's notes: "IRQ trigger
+/// at HTIME*4+18, $4211 flag at +14". byuu's test_irq/test_nmi pass with this.
+const SIGNAL_DELAY: u64 = 4;
+
 pub struct Bus {
     pub cart: Cart,
     /// Work RAM, 128 KB.
@@ -76,6 +87,23 @@ pub struct Bus {
     /// came during the DMA lets one more short instruction (like INC A) run first. (Found on
     /// real hardware by Sour's dma_irq_test.)
     pub poll_hold: u8,
+    /// When the $4211 timer IRQ flag and the $4210 NMI flag were last set (master clock).
+    /// The CPU only notices a new flag 4 master cycles later, and reading the register
+    /// within those 4 cycles doesn't clear it yet (see `SIGNAL_DELAY`).
+    pub irq_flag_at: u64,
+    pub nmi_flag_at: u64,
+    /// The interrupt check for the cycle right after a write, taken just BEFORE the write
+    /// lands (see `write`). `snapshot_taken` says it's waiting to be used.
+    pub pending_nmi: bool,
+    pub pending_irq: bool,
+    pub snapshot_taken: bool,
+    /// A DMA byte is being copied right now. HDMA can't cut into the middle of one: if
+    /// its time comes, it waits for the byte to finish (the two `waiting` flags remember
+    /// that it's waiting). All three are always false between instructions, so save
+    /// states don't need them.
+    pub dma_byte_busy: bool,
+    pub hdma_init_waiting: bool,
+    pub hdma_line_waiting: bool,
 
     /// The sound computer (SPC700 + DSP). The CPU talks to it through $2140-$2143.
     pub apu: Apu,
@@ -110,6 +138,14 @@ impl Bus {
             poll_nmi: false,
             poll_irq: false,
             poll_hold: 0,
+            irq_flag_at: 0,
+            nmi_flag_at: 0,
+            pending_nmi: false,
+            pending_irq: false,
+            snapshot_taken: false,
+            dma_byte_busy: false,
+            hdma_init_waiting: false,
+            hdma_line_waiting: false,
             apu: { let mut apu = Apu::new(); apu.set_pal(pal); apu },
             log_b_bus: false,
             b_bus_log: Vec::new(),
@@ -140,14 +176,37 @@ impl Bus {
 
     /// One CPU cycle of `cycles` master clocks goes by.
     fn cpu_tick(&mut self, cycles: u64) {
-        if self.poll_hold > 0 {
+        self.cpu_cycle_start();
+        self.add_clock(cycles);
+    }
+
+    /// The start of a CPU cycle: this is when the CPU looks at the interrupt wires.
+    fn cpu_cycle_start(&mut self) {
+        if self.snapshot_taken {
+            self.snapshot_taken = false;
+            (self.poll_nmi, self.poll_irq) = (self.pending_nmi, self.pending_irq);
+            // (If that write started a DMA, this cycle is the first of the 2 that still
+            // see the wires from before the DMA: the snapshot is from before it. Sour's
+            // dma_irq_test.)
+            self.poll_hold = self.poll_hold.saturating_sub(1);
+        } else if self.poll_hold > 0 {
             self.poll_hold -= 1;
         } else {
-            self.poll_nmi = self.timing.nmi_request;
-            self.poll_irq = self.irq_flag;
+            self.take_snapshot();
         }
-        self.add_clock(cycles);
-        self.alu.step();
+    }
+
+    fn take_snapshot(&mut self) {
+        let (n, i) = self.interrupt_lines();
+        self.poll_nmi = n;
+        self.poll_irq = i;
+    }
+
+    /// The NMI and IRQ wires as the CPU sees them right now: a flag set less than
+    /// `SIGNAL_DELAY` master cycles ago hasn't reached the CPU yet.
+    fn interrupt_lines(&self) -> (bool, bool) {
+        (self.timing.nmi_request && self.master_clock >= self.nmi_flag_at + SIGNAL_DELAY,
+         self.irq_flag && self.master_clock >= self.irq_flag_at + SIGNAL_DELAY)
     }
 
     /// Time that passes during DMA (the CPU is paused).
@@ -273,14 +332,17 @@ impl Bus {
             0x4210 => {
                 // RDNMI: bit 7 = NMI flag (reading clears it), bits 0-3 = CPU version (2).
                 let v = (self.nmi_flag as u8) << 7 | (self.mdr & 0x70) | 0x02;
-                self.nmi_flag = false;
-                self.update_nmi_line();
+                // (A flag set in the last 4 master cycles survives the read: byuu's notes.)
+                if self.master_clock >= self.nmi_flag_at + SIGNAL_DELAY {
+                    self.nmi_flag = false;
+                    self.update_nmi_line();
+                }
                 v
             }
             0x4211 => {
                 // TIMEUP: bit 7 = timer IRQ flag (reading clears it).
                 let v = (self.irq_flag as u8) << 7 | (self.mdr & 0x7f);
-                self.irq_flag = false;
+                if self.master_clock >= self.irq_flag_at + SIGNAL_DELAY { self.irq_flag = false; }
                 v
             }
             0x4212 => {
@@ -338,19 +400,36 @@ impl Bus {
 
 /// The CPU's view of the bus: every access costs time based on the address.
 impl cpu::Bus for Bus {
+    // The multiply/divide unit does one step per CPU cycle. A read sees the answer as it
+    // was BEFORE this cycle's step; a write to start a new one comes AFTER the step. So a
+    // multiply started by a write and read n cycles later has done n steps (blargg's
+    // mul_timing/div_timing, checked on a real SNES).
     fn read(&mut self, addr: u32) -> u8 {
-        self.cpu_tick(self.access_cycles(addr));
+        let c = self.access_cycles(addr);
+        self.cpu_cycle_start();
+        self.add_clock(c - READ_BEFORE_END);
         let v = self.read_byte(addr).unwrap_or(self.mdr);
+        self.add_clock(READ_BEFORE_END);
         self.mdr = v;
+        self.alu.step();
         v
     }
     fn write(&mut self, addr: u32, value: u8) {
         self.cpu_tick(self.access_cycles(addr));
+        self.alu.step();
+        // The interrupt check for the NEXT cycle happens before this write lands, so a
+        // write that sets off an interrupt (like turning on NMI in $4200 during vblank)
+        // is seen one cycle later (byuu's test_nmi test 27, from a real SNES).
+        if self.poll_hold == 0 {
+            (self.pending_nmi, self.pending_irq) = self.interrupt_lines();
+            self.snapshot_taken = true;
+        }
         self.mdr = value;
         self.write_byte(addr, value);
     }
     fn idle(&mut self) {
         self.cpu_tick(6);
+        self.alu.step();
     }
     /// Vectors are read like normal, but a cartridge chip (the SA-1) may swap in its own.
     fn read_vector(&mut self, addr: u32) -> u8 {
@@ -437,11 +516,18 @@ mod tests {
     #[test]
     fn rdnmi_and_timeup_clear_on_read() {
         let mut bus = new_bus();
-        bus.nmi_flag = true;
         bus.mdr = 0;
+        // The flag goes up right now. The first read grabs its byte 2 cycles later (6-cycle
+        // I/O read, 4 before the end): that's too soon to clear it, so it's still there
+        // next time. The second read clears it.
+        bus.nmi_flag = true;
+        bus.nmi_flag_at = bus.master_clock;
+        assert_eq!(bus.read(0x00_4210) & 0x8f, 0x82);
         assert_eq!(bus.read(0x00_4210) & 0x8f, 0x82);
         assert_eq!(bus.read(0x00_4210) & 0x8f, 0x02);
         bus.irq_flag = true;
+        bus.irq_flag_at = bus.master_clock;
+        assert_eq!(bus.read(0x00_4211) & 0x80, 0x80);
         assert_eq!(bus.read(0x00_4211) & 0x80, 0x80);
         assert_eq!(bus.read(0x00_4211) & 0x80, 0x00);
     }
@@ -453,11 +539,12 @@ mod tests {
         let mut bus = new_bus();
         bus.write(0x00_4202, 200);
         bus.write(0x00_4203, 150);
-        // Too early: 3 idle cycles + the read's own cycle = 4 of the 8 steps. So far only
-        // the low 4 bits of 200 (%1100_1000 -> %1000 = 8) have been used: 8 x 150 = 1200 = $04B0.
-        for _ in 0..3 { bus.idle(); }
+        // Too early: 4 idle cycles = 4 of the 8 steps (a read sees the answer from before
+        // its own cycle's step). So far only the low 4 bits of 200 (%1100_1000 -> %1000 = 8)
+        // have been used: 8 x 150 = 1200 = $04B0.
+        for _ in 0..4 { bus.idle(); }
         assert_eq!(bus.read(0x00_4216), 0xb0);
-        // 4 more cycles and it's done.
+        // That read was step 5; 3 more cycles and all 8 are done.
         for _ in 0..3 { bus.idle(); }
         let lo = bus.read(0x00_4216) as u16;
         let hi = bus.read(0x00_4217) as u16;
@@ -471,7 +558,8 @@ mod tests {
         bus.write(0x00_4204, 0x39); // 12345 = $3039
         bus.write(0x00_4205, 0x30);
         bus.write(0x00_4206, 100);
-        for _ in 0..15 { bus.idle(); }
+        // The divider takes 16 steps, one per cycle.
+        for _ in 0..16 { bus.idle(); }
         let q = bus.read(0x00_4214) as u16 | (bus.read(0x00_4215) as u16) << 8;
         let r = bus.read(0x00_4216) as u16 | (bus.read(0x00_4217) as u16) << 8;
         assert_eq!((q, r), (123, 45));
@@ -507,7 +595,8 @@ mod tests {
 impl crate::state::Save for Bus {
     fn state(&mut self, s: &mut crate::state::State) {
         crate::save_fields!(s, self, wram, wram_port_addr, mdr, master_clock, nmitimen, wrio, htime, vtime,
-            fast_rom, hdma_enable, nmi_flag, irq_flag, in_vblank, poll_nmi, poll_irq, poll_hold);
+            fast_rom, hdma_enable, nmi_flag, irq_flag, in_vblank, poll_nmi, poll_irq, poll_hold,
+            irq_flag_at, nmi_flag_at, pending_nmi, pending_irq, snapshot_taken);
         s.sub("cart", &mut self.cart);
         s.sub("alu", &mut self.alu);
         s.subs("dma", &mut self.dma);

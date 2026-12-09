@@ -37,6 +37,9 @@ use crate::bus::Bus;
 
 /// Where things happen along a line (master cycles from the line start).
 const NMI_AT: u16 = 2;
+/// The $4210 flag goes up at dot 0.5 (HC 2), but the NMI wire to the CPU only at HC 6
+/// (byuu's test_nmi, which counts cycles around the start of vblank on a real SNES).
+const NMI_LINE_AT: u16 = 6;
 const HDMA_INIT_AT: u16 = 24;
 const OAM_RELOAD_AT: u16 = 40;
 const JOYPAD_AT: u16 = 130;
@@ -151,7 +154,7 @@ impl Bus {
     fn next_event(&self) -> u16 {
         let h = self.timing.h;
         let mut next = self.line_length();
-        for p in [NMI_AT, HDMA_INIT_AT, OAM_RELOAD_AT, DRAW_START_AT, JOYPAD_AT, self.timing.refresh_at, HDMA_AT] {
+        for p in [NMI_AT, NMI_LINE_AT, HDMA_INIT_AT, OAM_RELOAD_AT, DRAW_START_AT, JOYPAD_AT, self.timing.refresh_at, HDMA_AT] {
             if p > h && p < next { next = p; }
         }
         for p in [self.irq_position(), self.timing.irq_spill].into_iter().flatten() {
@@ -187,11 +190,12 @@ impl Bus {
 
         if self.irq_position() == Some(h) {
             self.irq_flag = true;
+            self.irq_flag_at = self.master_clock;
         }
         if self.timing.irq_spill == Some(h) {
             self.timing.irq_spill = None;
             // (only if the timer IRQ is still switched on)
-            if self.nmitimen & 0x30 != 0 { self.irq_flag = true; }
+            if self.nmitimen & 0x30 != 0 { self.irq_flag = true; self.irq_flag_at = self.master_clock; }
         }
         if h == self.timing.refresh_at {
             // The refresh makes time pass, so it goes last.
@@ -207,12 +211,14 @@ impl Bus {
         match h {
             NMI_AT if first_vblank_line => {
                 self.nmi_flag = true;
-                self.update_nmi_line();
+                self.nmi_flag_at = self.master_clock;
             }
+            NMI_LINE_AT if first_vblank_line => self.update_nmi_line(),
             OAM_RELOAD_AT if first_vblank_line => self.ppu.reload_oam_addr(),
             JOYPAD_AT if first_vblank_line && self.nmitimen & 1 != 0 => {
                 self.joy.start_auto_read(self.master_clock);
             }
+            HDMA_INIT_AT if v == 0 && self.dma_byte_busy => self.hdma_init_waiting = true,
             HDMA_INIT_AT if v == 0 => self.hdma_init(),
             DRAW_START_AT if v >= 1 && !self.in_vblank => self.ppu.start_line(v),
             // HDMA makes time pass, so it goes last.
@@ -220,7 +226,7 @@ impl Bus {
                 // The beam has passed the last pixel: finish the line before HDMA
                 // changes things for the next one.
                 self.ppu.finish_line();
-                self.hdma_line();
+                if self.dma_byte_busy { self.hdma_line_waiting = true; } else { self.hdma_line(); }
             }
             _ => {}
         }
@@ -334,12 +340,15 @@ mod tests {
         let mut bus = new_bus();
         bus.nmitimen = 0x80;
         while !bus.timing.frame_ready { bus.add_clock(2); }
-        // vblank starts at line 225; the flag shows up 2 cycles in.
+        // vblank starts at line 225; the $4210 flag shows up 2 cycles in...
         bus.add_clock(4);
         assert_eq!(bus.timing.v, 225);
         assert!(bus.nmi_flag);
-        assert!(bus.timing.nmi_request);
         assert!(bus.in_vblank);
+        assert!(!bus.timing.nmi_request);
+        // ...and the NMI wire to the CPU 6 cycles in.
+        bus.add_clock(4);
+        assert!(bus.timing.nmi_request);
     }
 
     #[test]

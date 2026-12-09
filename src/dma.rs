@@ -121,8 +121,11 @@ impl Bus {
     fn dma_copy_byte(&mut self, b_to_a: bool, a_full: u32, b_reg: u8) {
         self.dma_tick(8);
         // The WRAM port ($2180) can't be used to copy WRAM to WRAM: WRAM can't be read
-        // and written in the same moment, so nothing happens.
+        // and written in the same moment. Copying WRAM -> $2180 writes nothing. The other
+        // way ($2180 -> WRAM) does write the WRAM byte, but not with real data: byuu's
+        // test_dmavalid saw $00 on a real SNES.
         if b_reg == 0x80 && self.is_wram(a_full) {
+            if b_to_a { self.dma_a_bus_write(a_full, 0x00); }
             return;
         }
         if b_to_a {
@@ -169,7 +172,9 @@ impl Bus {
                 let c = self.dma[ch];
                 let offset = c.pattern()[position % c.pattern().len()];
                 let a_full = (c.a_bank as u32) << 16 | c.a_addr as u32;
+                self.dma_byte_busy = true;
                 self.dma_copy_byte(c.b_to_a(), a_full, c.b_addr.wrapping_add(offset));
+                self.dma_byte_busy = false;
                 // Step the A-bus address (it never leaves its bank).
                 let c = &mut self.dma[ch];
                 match (c.control >> 3) & 3 {
@@ -179,7 +184,10 @@ impl Bus {
                 }
                 c.count = c.count.wrapping_sub(1);
                 position += 1;
-                if c.count == 0 { break; }
+                // Now the byte is done, HDMA gets its turn if it was waiting.
+                if self.hdma_init_waiting { self.hdma_init_waiting = false; self.hdma_init(); }
+                if self.hdma_line_waiting { self.hdma_line_waiting = false; self.hdma_line(); }
+                if self.dma[ch].count == 0 { break; }
             }
         }
         // The CPU then waits to line back up with its own clock: it starts again a whole
@@ -197,19 +205,28 @@ impl Bus {
     /// starts working on the next line, from wherever its table address ($43x8) and line
     /// counter ($43xA) are (fullsnes/anomie: HDMA can be started mid-frame that way).
     pub fn hdma_init(&mut self) {
+        // Setting up HDMA has the same start-up cost as an HDMA line (if any channel is on):
+        // line up with the DMA unit's 8-cycle clock, then 18 cycles.
+        if self.hdma_enable != 0 {
+            self.dma_align();
+            self.dma_tick(18);
+        }
         for ch in 0..8 {
             self.dma[ch].hdma_done = false;
             self.dma[ch].hdma_do_transfer = false;
             if self.hdma_enable & (1 << ch) == 0 { continue; }
+            // Like a normal HDMA line, setting up a channel stops a DMA that was using
+            // it (byuu's test_dma tests 2 and 4, from a real SNES).
+            self.dma[ch].hdma_stopped_dma = true;
             self.dma[ch].table_addr = self.dma[ch].a_addr;
-            self.hdma_load_entry(ch);
+            self.hdma_load_entry(ch, 8);
         }
     }
 
     /// Read the next entry of a channel's HDMA table: a line count byte, and in indirect
     /// mode a 2-byte pointer to the data. A line count of 0 ends the table.
-    fn hdma_load_entry(&mut self, ch: usize) {
-        self.dma_tick(8);
+    fn hdma_load_entry(&mut self, ch: usize, read_cost: u64) {
+        self.dma_tick(read_cost);
         let c = self.dma[ch];
         let at = (c.a_bank as u32) << 16 | c.table_addr as u32;
         let lines = self.dma_a_bus_read(at);
@@ -217,9 +234,19 @@ impl Bus {
         c.table_addr = c.table_addr.wrapping_add(1);
         c.line_counter = lines;
         if lines == 0 {
-            // TODO(accuracy): in indirect mode hardware still fetches part of a pointer here.
             c.hdma_done = true;
             c.hdma_do_transfer = false;
+            // In indirect mode the hardware still reads one more byte, as the high half of
+            // the pointer, and the low half becomes 0 (byuu's test_hdma test 1, checked on
+            // a real SNES: the table address ends up 2 past the start).
+            if c.indirect() {
+                self.dma_tick(8);
+                let at = (self.dma[ch].a_bank as u32) << 16 | self.dma[ch].table_addr as u32;
+                let hi = self.dma_a_bus_read(at) as u16;
+                let c = &mut self.dma[ch];
+                c.table_addr = c.table_addr.wrapping_add(1);
+                c.count = hi << 8;
+            }
             return;
         }
         c.hdma_do_transfer = true;
@@ -238,9 +265,13 @@ impl Bus {
     pub fn hdma_line(&mut self) {
         let active = (0..8).any(|ch| self.hdma_enable & (1 << ch) != 0 && !self.dma[ch].hdma_done);
         if !active { return; }
-        self.dma_tick(18); // HDMA setup overhead
+        // HDMA setup: line up with the DMA unit's 8-cycle clock, then 18 cycles.
+        self.dma_align();
+        self.dma_tick(18);
+        let on = |bus: &Bus, ch: usize| bus.hdma_enable & (1 << ch) != 0 && !bus.dma[ch].hdma_done;
+        // First every channel copies its bytes (8 cycles per channel, plus 8 per byte)...
         for ch in 0..8 {
-            if self.hdma_enable & (1 << ch) == 0 || self.dma[ch].hdma_done { continue; }
+            if !on(self, ch) { continue; }
             self.dma_tick(8);
             let c = self.dma[ch];
             if c.hdma_do_transfer {
@@ -259,14 +290,26 @@ impl Bus {
                     self.dma_copy_byte(c.b_to_a(), a_full, c.b_addr.wrapping_add(offset));
                 }
             }
+        }
+        // ...then every channel counts down its lines, and reads its next table entry if
+        // it's time. (byuu's test_hdmatiming: the copies and the line loads aren't mixed
+        // channel by channel, and loading a line count costs no extra time here.)
+        for ch in 0..8 {
+            if !on(self, ch) { continue; }
             // Count down the lines. Bit 7 (repeat) says whether to copy again next line.
             let c = &mut self.dma[ch];
             c.line_counter = c.line_counter.wrapping_sub(1);
             c.hdma_do_transfer = c.line_counter & 0x80 != 0;
             if c.line_counter & 0x7f == 0 {
-                self.hdma_load_entry(ch);
+                self.hdma_load_entry(ch, 0);
             }
         }
+    }
+
+    /// The DMA unit runs on its own clock that ticks every 8 master cycles (counted from
+    /// power-on). HDMA waits for the next tick before it starts, like general DMA does.
+    fn dma_align(&mut self) {
+        self.dma_tick((8 - self.master_clock % 8) % 8);
     }
 }
 
