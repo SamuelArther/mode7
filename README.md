@@ -9,14 +9,15 @@ A from-scratch Super Nintendo emulator by Samuel. Part of the same family as
 >
 > Pictures are in: the PPU draws all 8 background modes (including Mode 7 and hires),
 > sprites, windows and color math, one scanline at a time, driven by a master-clock beam
-> timer (H/V counters, NMI, IRQs, HDMA, DRAM refresh). 76 of PeterLemon's test ROMs match
+> timer (H/V counters, NMI, IRQs, HDMA, DRAM refresh). 131 of PeterLemon's test ROMs match
 > their reference screenshots pixel for pixel, and Super Mario World reaches its title screen.
 >
 > Sound is in: the SPC700 sound CPU passes all 256,000 SingleStepTests (every bus cycle),
 > and the S-DSP plays all 8 voices with echo, step by step in the real chip's order.
 >
 > Cartridge chips are in: the Super FX (55 of PeterLemon's 58 Super FX test ROMs match their
-> screenshots), the DSP-1/2/3/4 (with your own firmware file), and the SA-1.
+> screenshots), the DSP-1/2/3/4, the SA-1, Seta's ST010/ST011 and ST018 (an ARM CPU), and
+> Capcom's CX4 (the chips with built-in programs need your own firmware files).
 
 ## Playing
 
@@ -62,12 +63,19 @@ Some games have an extra chip inside the cartridge. Mode7 finds out which one fr
 | DSP-1 | A math chip (3D rotation and projection) | Pilotwings, Super Mario Kart, Suzuka 8 Hours, Ballz 3D, Super Air Diver, and about 12 more |
 | DSP-2 / DSP-3 / DSP-4 | The same chip with other programs | Dungeon Master / SD Gundam GX / Top Gear 3000 |
 | SA-1 | A second 65816 CPU, 3 times faster than the SNES's own | Super Mario RPG, Kirby Super Star, Kirby's Dream Land 3, PGA Tour 96, Marvelous, and about 30 more (mostly Japan-only) |
+| ST010 / ST011 | Seta's bigger version of the DSP chip, with battery-backed RAM inside | F1 Race of Champions II / Hayazashi Nidan Morita Shogi |
+| ST018 | A 21 MHz ARM CPU (an older cousin of the Game Boy Advance's) that plays shogi | Hayazashi Nidan Morita Shogi 2 |
+| CX4 | Capcom's math chip that draws wireframes and turns sprites | Mega Man X2, Mega Man X3 |
 
-The DSP chips run a program that's built into them at the factory. That program belongs to Nintendo, so
-it isn't included. If you have a copy, put it in `~/.mode7/firmware/` (or the folder in `MODE7_FIRMWARE_DIR`):
-`dsp1b.rom` (most DSP-1 games), `dsp1.rom` (Pilotwings), `dsp2.rom`, `dsp3.rom`, `dsp4.rom`. A copy
-stuck onto the end of the game file also works. Without it, the game won't start and Mode7 says which file is
-missing.
+The DSP, ST010/ST011, ST018 and CX4 chips run a program (or use tables) built into them at the factory.
+Those belong to Nintendo, Seta and Capcom, so they aren't included. If you have copies, put them in
+`~/.mode7/firmware/` (or the folder in `MODE7_FIRMWARE_DIR`): `dsp1b.rom` (most DSP-1 games), `dsp1.rom`
+(Pilotwings), `dsp2.rom`, `dsp3.rom`, `dsp4.rom`, `st010.rom`, `st011.rom`, `st018.rom`, `cx4.rom`. For the
+DSP and ST010/ST011, a copy stuck onto the end of the game file also works. Without it, the game won't start
+and Mode7 says which file is missing.
+
+The sound computer's tiny 64-byte start-up program (the IPL) is built in: Mode7 has its own, written from
+scratch. If you put the real one in the firmware folder as `spc700.rom`, Mode7 uses that instead.
 
 ## Trying it
 
@@ -100,6 +108,29 @@ cargo test --release --test test_roms -- --nocapture
 
 It prints PASS/FAIL/SKIP for each ROM and saves our pictures in `tests/roms/out/`.
 
+More test ROMs check themselves and write the answer on the screen (`tests/text_roms.rs`; where to get
+them is at the top of that file), and `tests/undisbeliever.rs` runs undisbeliever's timing tests.
+
+### Scoreboard
+
+| Tests | Result |
+| --- | --- |
+| 65816 CPU, SingleStepTests | all 5,080,400 pass (registers, memory and every bus cycle) |
+| SPC700 sound CPU, SingleStepTests | all 256,000 pass |
+| PeterLemon's test ROMs (pictures) | 131 match pixel for pixel, 4 don't, 29 can't be compared (no screenshot, the screenshot needs controller input or MSU-1 files, or it isn't a real SNES picture) |
+| blargg's SPC700/DSP tests | all pass but one check: the built-in IPL isn't Nintendo's, so "verify IPL ROM" fails (it passes with the real `spc700.rom`) |
+| blargg's CPU/timer ROMs (exec_io, timers, mul/div timing, ADC/SBC...) | all pass |
+| gilyon's cputest-basic, cputest-full, spctest | all pass |
+| Sour's dma_irq_test | matches real hardware |
+| byuu's snestest (DMA, HDMA, IRQ, NMI, VRAM), test_dmavalid, test_hdmadisable, test_mdrhdma, test_mul | all pass |
+| undisbeliever's timing tests | all pass |
+| Overload's cx4test | all 7 pass |
+| ST010 / ST011 / ST018 firmware | multiply, RAM self tests, and the ST018's own ROM checksums all come out right |
+
+Still to fix: the 4 pictures above (3 Super FX pictures where a DMA on line 17 runs about 100 cycles late,
+and an interlace font picture), and byuu's test_hdmatiming and test_hdmasync, which check HDMA and DMA timing
+down to the clock.
+
 ## The goal
 
 The most accurate SNES emulator out there, built the Sprite0 way: our own code, proven by testing, simple to
@@ -115,7 +146,7 @@ Named after the SNES's famous **Mode 7** graphics mode, the rotating and scaling
 | CPU | Ricoh 5A22 (a 65816), with its DMA and HDMA |
 | PPU | Both picture chips: backgrounds, sprites, Mode 7, color math, windows |
 | SPC700 + DSP | The separate sound computer and its 8-voice sound chip |
-| Cartridges | LoROM, HiROM, and special chips like the Super FX and SA-1 |
+| Cartridges | LoROM, HiROM, and special chips: Super FX, DSP-1/2/3/4, SA-1, ST010/ST011, ST018, CX4 |
 
 ## License
 

@@ -87,3 +87,106 @@ fn super_fx_irq_reaches_the_snes() {
     assert_eq!(snes.bus.wram[0x10], 0x2a, "the IRQ handler ran and read R0");
     assert!(snes.cpu.stopped);
 }
+
+/// A LoROM cartridge for one of the "custom" chips: cartridge type $Fx and the sub type
+/// at $FFBF (1 = ST010/ST011, 2 = ST018, $10 = CX4).
+fn custom_cart(cart_type: u8, sub_type: u8, title: &[u8; 21]) -> Option<Cart> {
+    let mut rom = cartridge(cart_type, &[]);
+    rom[0x7fc0..0x7fd5].copy_from_slice(title);
+    rom[0x7fd5] = 0x30;
+    rom[0x7fbf] = sub_type;
+    match Cart::from_bytes(rom) {
+        Ok(c) => Some(c),
+        Err(e) if e.contains("firmware") => {
+            eprintln!("skipping: {e}");
+            None
+        }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// The ST010 (F1 Race of Champions II) running Seta's firmware. The SNES writes a command
+/// number to RAM $0020 and sets bit 7 of $0021; the chip clears it when it's done.
+/// Command 6 multiplies $0000 by $0002 into $0010-$0013 (the chip's multiplier always
+/// doubles, and the firmware passes that on).
+#[test]
+fn st010_multiplies_and_keeps_its_ram() {
+    let Some(mut cart) = custom_cart(0xf6, 0x01, b"F1 ROC II            ") else { return };
+    assert_eq!(cart.chip_name(), Some("ST010"));
+    let mut now = 2_000_000;
+    cart.run_chip(now);
+    // At power-on the firmware hands the SNES a 16-bit number (DR) and waits for it to be read.
+    assert_eq!(cart.cpu_read(0x60, 0x0001, now), Some(0x80), "SR: RQM, a number is waiting");
+    cart.cpu_read(0x60, 0x0000, now);
+    cart.cpu_read(0x60, 0x0000, now);
+    for (a, b, product) in [(3i16, 5i16, 30i32), (-2, 3, -12), (0x1234, 0x5678, 0x1234 * 0x5678 * 2)] {
+        for (at, v) in [(0x0000, a as u16), (0x0002, b as u16), (0x0020, 0x8006)] {
+            cart.cpu_write(0x68, at, v as u8, now);
+            cart.cpu_write(0x68, at + 1, (v >> 8) as u8, now);
+        }
+        let mut done = false;
+        for _ in 0..100 {
+            now += 1000;
+            if cart.cpu_read(0x68, 0x0021, now).unwrap() & 0x80 == 0 { done = true; break; }
+        }
+        assert!(done, "the command finished");
+        let r: Vec<u8> = (0x10..0x14).map(|at| cart.cpu_read(0x68, at, now).unwrap()).collect();
+        assert_eq!(i32::from_le_bytes(r.try_into().unwrap()), product, "{a} x {b} (x 2)");
+    }
+    // Its RAM is the battery save.
+    cart.cpu_write(0x68, 0x0800, 0x77, now);
+    cart.sync_battery();
+    assert_eq!(cart.sram[0x800], 0x77);
+}
+
+/// The ST018 (Hayazashi Nidan Morita Shogi 2) running Seta's firmware on our ARM CPU: its
+/// two self tests pass, and it adds up its own 128 KB program and 32 KB of tables (as
+/// 32-bit numbers) and sends the sums back byte by byte, low byte first.
+#[test]
+fn st018_self_tests_and_checksums() {
+    let Some(mut cart) = custom_cart(0xf5, 0x02, b"MORITA SHOGI 2       ") else { return };
+    assert_eq!(cart.chip_name(), Some("ST018"));
+    let firmware = std::fs::read(mode7::cart::firmware_dir().join("st018.rom")).unwrap();
+    let sum = |bytes: &[u8]| bytes.chunks(4).fold(0u32, |s, w| s.wrapping_add(u32::from_le_bytes(w.try_into().unwrap())));
+    let mut now = 0u64;
+    let mut ask = |cart: &mut Cart, command: u8, answer_bytes: usize| -> Vec<u8> {
+        cart.cpu_write(0, 0x3802, command, now);
+        let mut answer = Vec::new();
+        for _ in 0..20_000 {
+            now += 2000;
+            if cart.cpu_read(0, 0x3804, now).unwrap() & 1 != 0 {
+                answer.push(cart.cpu_read(0, 0x3800, now).unwrap());
+                if answer.len() == answer_bytes { break; }
+            }
+        }
+        answer
+    };
+    assert_eq!(ask(&mut cart, 0xf1, 1), [0], "self test 1 (it fills the RAM)");
+    assert_eq!(ask(&mut cart, 0xf2, 1), [0], "self test 2 (the RAM still holds what test 1 wrote)");
+    assert_eq!(ask(&mut cart, 0xf5, 4), sum(&firmware[..0x20000]).to_le_bytes(), "program checksum");
+    assert_eq!(ask(&mut cart, 0xf6, 4), sum(&firmware[0x20000..]).to_le_bytes(), "table checksum");
+}
+
+/// The ST011 (Hayazashi Nidan Morita Shogi) running Seta's firmware: at power-on it switches
+/// its data port to 8 bits and waits for a command byte. Command $F1 is its RAM self test:
+/// it fills all 2048 numbers of RAM, checks them, and answers 0 (or $FF and where it broke).
+/// (Its shogi commands aren't documented anywhere, so this is what we can check without the game.)
+#[test]
+fn st011_ram_self_test() {
+    let Some(mut cart) = custom_cart(0xf6, 0x01, b"MORITA SHOGI         ") else { return };
+    assert_eq!(cart.chip_name(), Some("ST011"));
+    let mut now = 2_000_000;
+    cart.run_chip(now);
+    assert_eq!(cart.cpu_read(0x60, 0x0001, now), Some(0xc4), "SR: waiting, 8-bit port");
+    cart.cpu_write(0x60, 0x0000, 0xf1, now);
+    assert_eq!(cart.cpu_read(0x60, 0x0001, now).unwrap() & 0x80, 0, "busy");
+    let mut answer = None;
+    for _ in 0..100 {
+        now += 10_000;
+        if cart.cpu_read(0x60, 0x0001, now).unwrap() & 0x80 != 0 {
+            answer = cart.cpu_read(0x60, 0x0000, now);
+            break;
+        }
+    }
+    assert_eq!(answer, Some(0x00), "the RAM self test passed");
+}

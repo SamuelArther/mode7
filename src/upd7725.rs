@@ -19,6 +19,12 @@
 //! - The SNES talks to it through two ports: DR (data, 8 or 16 bits) and SR (status). The
 //!   RQM bit in SR says "I'm waiting for you to read or write DR".
 //!
+//! The bigger brother, the NEC uPD96050, is inside Seta's ST010 (F1 Race of Champions) and
+//! ST011 (Hayazashi Nidan Morita Shogi). Same instructions, but more of everything: 16384
+//! instructions of program ROM, 2048 numbers of data ROM, 2048 of RAM (battery-backed, and
+//! the SNES can read and write it directly), and an 8-level return stack. `wide` says
+//! which chip this is.
+//!
 //! Written from the nocash "fullsnes" document.
 
 /// The flags of one accumulator.
@@ -46,12 +52,20 @@ pub struct Upd7725 {
     pub program: Vec<u32>,
     /// Data ROM: 1024 numbers.
     pub data: Vec<u16>,
-    /// Data RAM: 256 numbers.
+    /// Data RAM: 256 numbers (uPD77C25).
     pub ram: [u16; 256],
+    /// The uPD96050 (ST010/ST011) instead: 2048 numbers of RAM. Empty on the uPD77C25.
+    pub big_ram: Vec<u16>,
+    /// This is a uPD96050 (see the top of the file).
+    pub wide: bool,
+    /// The SNES (or the chip) changed the uPD96050's RAM since the cartridge last copied
+    /// it into its battery save.
+    pub ram_changed: bool,
 
     pub pc: u16,
-    /// The return-address stack: 4 levels.
+    /// The return-address stack: 4 levels (and 4 more on the uPD96050).
     stack: [u16; 4],
+    stack_more: [u16; 4],
     sp: usize,
     pub a: u16,
     pub b: u16,
@@ -88,9 +102,12 @@ impl Upd7725 {
     /// Build the chip from a firmware file (any of the 3 layouts people have saved them in).
     pub fn from_firmware(bytes: &[u8]) -> Result<Upd7725, String> {
         let (program, data) = parse_firmware(bytes)?;
+        let wide = program.len() > 2048;
         let mut chip = Upd7725 {
             program, data, ram: [0; 256],
-            pc: 0, stack: [0; 4], sp: 0,
+            big_ram: if wide { vec![0; 2048] } else { Vec::new() },
+            wide, ram_changed: false,
+            pc: 0, stack: [0; 4], stack_more: [0; 4], sp: 0,
             a: 0, b: 0, fa: Flags::default(), fb: Flags::default(),
             tr: 0, trb: 0, k: 0, l: 0, dp: 0, rp: 0, dr: 0, sr: 0, so: 0,
             clock_hz: 7_600_000,
@@ -110,6 +127,49 @@ impl Upd7725 {
         self.fb = Flags::default();
         self.sr = 0;
         self.rp = 0x3ff;
+    }
+
+    // How many bits each pointer has on this chip.
+    fn pc_mask(&self) -> u16 { if self.wide { 0x3fff } else { 0x7ff } }
+    fn rp_mask(&self) -> u16 { if self.wide { 0x7ff } else { 0x3ff } }
+    fn dp_mask(&self) -> u16 { if self.wide { 0x7ff } else { 0xff } }
+
+    fn ram_at(&self, i: u16) -> u16 {
+        if self.wide { self.big_ram[(i & 0x7ff) as usize] } else { self.ram[(i & 0xff) as usize] }
+    }
+    fn set_ram(&mut self, i: u16, v: u16) {
+        if self.wide {
+            self.big_ram[(i & 0x7ff) as usize] = v;
+            self.ram_changed = true;
+        } else {
+            self.ram[(i & 0xff) as usize] = v;
+        }
+    }
+
+    /// The SNES reads the uPD96050's RAM directly: 4 KB, even addresses are the low half
+    /// of each number and odd ones the high half.
+    pub fn snes_read_ram(&self, addr: u16) -> u8 {
+        let v = self.ram_at(addr >> 1);
+        if addr & 1 == 0 { v as u8 } else { (v >> 8) as u8 }
+    }
+    pub fn snes_write_ram(&mut self, addr: u16, value: u8) {
+        let v = self.ram_at(addr >> 1);
+        let v = if addr & 1 == 0 { (v & 0xff00) | value as u16 } else { (v & 0x00ff) | (value as u16) << 8 };
+        self.set_ram(addr >> 1, v);
+    }
+
+    fn stack_slot(&mut self, i: usize) -> &mut u16 {
+        if i < 4 { &mut self.stack[i] } else { &mut self.stack_more[i - 4] }
+    }
+    fn push(&mut self, pc: u16) {
+        let depth = if self.wide { 8 } else { 4 };
+        *self.stack_slot(self.sp) = pc;
+        self.sp = (self.sp + 1) % depth;
+    }
+    fn pop(&mut self) -> u16 {
+        let depth = if self.wide { 8 } else { 4 };
+        self.sp = (self.sp + depth - 1) % depth;
+        *self.stack_slot(self.sp)
     }
 
     /// Run until the SNES master clock reaches `now`.
@@ -167,8 +227,8 @@ impl Upd7725 {
 
     /// Run one instruction.
     pub fn step(&mut self) {
-        let op = self.program[self.pc as usize & 0x7ff];
-        self.pc = (self.pc + 1) & 0x7ff;
+        let op = self.program[(self.pc & self.pc_mask()) as usize];
+        self.pc = (self.pc + 1) & self.pc_mask();
         self.instructions += 1;
         match op >> 22 {
             0 | 1 => self.alu(op),
@@ -189,7 +249,7 @@ impl Upd7725 {
             0x3 => self.tr,
             0x4 => self.dp,
             0x5 => self.rp,
-            0x6 => self.data[self.rp as usize & 0x3ff],
+            0x6 => self.data[(self.rp & self.rp_mask()) as usize],
             // SGN: the biggest number in the direction of the last overflow (for clamping).
             0x7 => if self.fa.s1 { 0x7fff } else { 0x8000 },
             0x8 => {
@@ -202,7 +262,7 @@ impl Upd7725 {
             0xb | 0xc => 0, // serial input: nothing is connected
             0xd => self.k,
             0xe => self.l,
-            _ => self.ram[self.dp as usize & 0xff],
+            _ => self.ram_at(self.dp),
         }
     }
 
@@ -212,8 +272,8 @@ impl Upd7725 {
             0x1 => self.a = v,
             0x2 => self.b = v,
             0x3 => self.tr = v,
-            0x4 => self.dp = v & 0xff,
-            0x5 => self.rp = v & 0x3ff,
+            0x4 => self.dp = v & self.dp_mask(),
+            0x5 => self.rp = v & self.rp_mask(),
             0x6 => {
                 // Writing DR means "here's a number for you": tell the SNES.
                 self.dr = v;
@@ -226,16 +286,16 @@ impl Upd7725 {
             0xb => {
                 // KLR: K = the value, L = the data ROM number at RP
                 self.k = v;
-                self.l = self.data[self.rp as usize & 0x3ff];
+                self.l = self.data[(self.rp & self.rp_mask()) as usize];
             }
             0xc => {
                 // KLM: L = the value, K = RAM at DP with bit 6 set
                 self.l = v;
-                self.k = self.ram[(self.dp as usize | 0x40) & 0xff];
+                self.k = self.ram_at(self.dp | 0x40);
             }
             0xd => self.l = v,
             0xe => self.trb = v,
-            _ => self.ram[self.dp as usize & 0xff] = v,
+            _ => self.set_ram(self.dp, v),
         }
     }
 
@@ -250,7 +310,7 @@ impl Upd7725 {
         let dst = op & 0xf;
 
         // The first input of the ALU must be read before the copy below can change RAM.
-        let ram_value = self.ram[self.dp as usize & 0xff];
+        let ram_value = self.ram_at(self.dp);
         let idb = self.read_src(src);
 
         if alu != 0 {
@@ -337,19 +397,38 @@ impl Upd7725 {
             3 => 0,
             _ => low,
         };
-        self.dp = ((self.dp & 0xf0) | low) ^ ((dph as u16) << 4);
-        if rp_dec { self.rp = self.rp.wrapping_sub(1) & 0x3ff; }
+        self.dp = ((self.dp & (self.dp_mask() & !0xf)) | low) ^ ((dph as u16) << 4);
+        if rp_dec { self.rp = self.rp.wrapping_sub(1) & self.rp_mask(); }
 
         if op & 0x40_0000 != 0 {
             // RT: return from a subroutine.
-            self.sp = (self.sp + 3) & 3;
-            self.pc = self.stack[self.sp];
+            self.pc = self.pop();
         }
     }
 
     fn jump(&mut self, op: u32) {
         let brch = (op >> 13) & 0x1ff;
-        let target = ((op >> 2) & 0x7ff) as u16;
+        // The uPD96050 keeps address bits 11-12 in the two bits the uPD77C25 leaves empty.
+        // Conditional jumps stay in the same half of its program (bit 13 doesn't change);
+        // JMP/CALL $101/$141 go to the top half and $100/$140 to the bottom half.
+        let target = if self.wide {
+            (self.pc & 0x2000) | ((op >> 2) & 0x7ff) as u16 | ((op & 3) as u16) << 11
+        } else {
+            ((op >> 2) & 0x7ff) as u16
+        };
+        if self.wide {
+            match brch {
+                0x000 => { self.pc = self.so & 0x3fff; return; } // JMPSO
+                0x100 | 0x101 => { self.pc = (target & 0x1fff) | ((brch & 1) as u16) << 13; return; }
+                0x140 | 0x141 => {
+                    let back = self.pc;
+                    self.push(back);
+                    self.pc = (target & 0x1fff) | ((brch & 1) as u16) << 13;
+                    return;
+                }
+                _ => {}
+            }
+        }
         let rqm = self.sr & RQM != 0;
         let dpl = self.dp & 0xf;
         let (fa, fb) = (self.fa, self.fb);
@@ -357,8 +436,8 @@ impl Upd7725 {
             0x100 => true,
             0x140 => {
                 // CALL: remember where to come back to.
-                self.stack[self.sp] = self.pc;
-                self.sp = (self.sp + 1) & 3;
+                let back = self.pc;
+                self.push(back);
                 true
             }
             0x080 => !fa.c,
@@ -408,15 +487,17 @@ impl Upd7725 {
 /// Every real DSP program starts with "JRQM $" (a wait for the SNES) within its first four
 /// instructions, which tells us the byte order.
 pub fn parse_firmware(bytes: &[u8]) -> Result<(Vec<u32>, Vec<u16>), String> {
+    // (program size, data size): uPD77C25 or uPD96050
+    let (program_len, data_len) = if bytes.len() == 0xd000 { (16384, 2048) } else { (2048, 1024) };
     let (width, big_endian) = match bytes.len() {
-        0x2000 => {
+        0x2000 | 0xd000 => {
             let looks_big = (0..4).any(|i| bytes[i * 3] == 0x97 && bytes[i * 3 + 1] == 0xc0);
             (3, looks_big)
         }
         0x2800 => (4, true),
-        n => return Err(format!("a DSP firmware file should be 8192 bytes (or 10240), not {n}")),
+        n => return Err(format!("a DSP firmware file should be 8192 bytes (or 10240; ST010/ST011: 53248), not {n}")),
     };
-    let program: Vec<u32> = (0..2048)
+    let program: Vec<u32> = (0..program_len)
         .map(|i| {
             let b = &bytes[i * width..i * width + 3];
             if big_endian {
@@ -426,8 +507,8 @@ pub fn parse_firmware(bytes: &[u8]) -> Result<(Vec<u32>, Vec<u16>), String> {
             }
         })
         .collect();
-    let data_at = 2048 * width;
-    let data: Vec<u16> = (0..1024)
+    let data_at = program_len * width;
+    let data: Vec<u16> = (0..data_len)
         .map(|i| {
             let b = &bytes[data_at + i * 2..data_at + i * 2 + 2];
             if big_endian { (b[0] as u16) << 8 | b[1] as u16 } else { (b[1] as u16) << 8 | b[0] as u16 }
@@ -598,7 +679,7 @@ impl crate::state::Save for Flags {
 impl crate::state::Save for Upd7725 {
     fn state(&mut self, s: &mut crate::state::State) {
         crate::save_fields!(s, self, ram, pc, stack, sp, a, b, tr, trb, k, l, dp, rp, dr, sr, so,
-            clock_hz, master_hz, master, remainder, instructions);
+            clock_hz, master_hz, master, remainder, instructions, big_ram, stack_more);
         s.sub("fa", &mut self.fa);
         s.sub("fb", &mut self.fb);
     }

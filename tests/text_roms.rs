@@ -285,3 +285,19 @@ fn byuu_stp_tests() {
     }
     assert!(failed.is_empty(), "{failed:#?}");
 }
+
+/// Overload's cx4test: the CX4's RAM, its copy at $7000 and its registers at $7F40-$7FFF
+/// (which bits stick, which are copies). Each of its 7 lines says PASS or FAIL. Needs
+/// cx4.rom in ~/.mode7/firmware (the chip's built-in tables), like the games do.
+#[test]
+fn cx4_test() {
+    let Some(path) = rom("higan/jonasquinn-test-roms/cx4test/cx4test.sfc") else { return };
+    if !mode7::cart::firmware_dir().join("cx4.rom").exists() {
+        eprintln!("cx4.rom isn't in the firmware folder, skipping");
+        return;
+    }
+    let text = run_until(&path, &["never"], 120);
+    let all = show(&text);
+    assert_eq!(all.matches("PASS").count(), 7, "{all}");
+    assert!(!all.contains("FAIL"), "{all}");
+}

@@ -18,6 +18,8 @@ use std::fmt;
 use crate::sa1::{self, Sa1};
 use crate::superfx::{self, SuperFx};
 use crate::upd7725::Upd7725;
+use crate::cx4::Cx4;
+use crate::st018::St018;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MapMode {
@@ -252,6 +254,15 @@ pub enum Chip {
     /// A DSP-1/2/3/4 (Pilotwings, Super Mario Kart, Dungeon Master, SD Gundam GX, Top Gear
     /// 3000...): a NEC uPD77C25 running Nintendo's firmware, and where its ports sit.
     Dsp(Box<Upd7725>, DspPorts),
+    /// Seta's ST010 (F1 Race of Champions) or ST011 (Hayazashi Nidan Morita Shogi): a NEC
+    /// uPD96050 running Seta's firmware. Its ports are at $60-$67:0000/0001 and its 4 KB
+    /// of battery-backed RAM at $68-$6F:0000-0FFF. The cartridge's `sram` is a copy of that
+    /// RAM for the battery save (see `sync_battery`).
+    St01x(Box<Upd7725>),
+    /// Capcom's CX4 (Mega Man X2 and X3). Its registers and RAM are at $6000-$7FFF.
+    Cx4(Box<Cx4>),
+    /// Seta's ST018 (Hayazashi Nidan Morita Shogi 2): an ARM CPU. Its ports are at $3800-$3804.
+    St018(Box<St018>),
     /// The SA-1 (Super Mario RPG, Kirby Super Star, Kirby's Dream Land 3, PGA Tour 96,
     /// Marvelous...): a second, faster 65816. Its BW-RAM is the cartridge's `sram`.
     Sa1(Box<Sa1>),
@@ -418,6 +429,49 @@ impl Cart {
             };
             chip = Chip::Dsp(Box::new(dsp), ports);
         }
+        if header.cart_type >> 4 == 0xf && best == MapMode::LoRom && data.get(best.header_offset() - 1) == Some(&0x01) {
+            // ST010 or ST011 (the "sub type" byte $FFBF = 1). Only one game has each; the
+            // shogi game has the ST011.
+            let t = header.title.to_uppercase();
+            let names: &[&str] = if t.contains("SHOGI") || t.contains("MORITA") { &["st011.rom"] } else { &["st010.rom"] };
+            let appended = data.len() % 0x8000 == 0xd000;
+            let firmware = if appended {
+                data.split_off(data.len() - 0xd000)
+            } else {
+                let dir = firmware_dir();
+                std::fs::read(dir.join(names[0])).map_err(|_| format!(
+                    "this game uses Seta's {} chip, and the chip's program (firmware) isn't included with Mode7 \
+                     because it belongs to Seta. Put a copy of {} in {}",
+                    if names[0] == "st011.rom" { "ST011" } else { "ST010" }, names[0], dir.display()))?
+            };
+            let mut st = Upd7725::from_firmware(&firmware)?;
+            if !st.wide { return Err(format!("{} should be 53248 bytes (a uPD96050 program)", names[0])); }
+            // ST010: 22 MHz crystal divided by 2. ST011: 15 MHz (fullsnes).
+            st.clock_hz = if names[0] == "st011.rom" { 15_000_000 } else { 11_000_000 };
+            if header.is_pal() { st.master_hz = 21_281_370; }
+            sram = vec![0; 0x1000];
+            chip = Chip::St01x(Box::new(st));
+        }
+        if header.cart_type >> 4 == 0xf && best == MapMode::LoRom && data.get(best.header_offset() - 1) == Some(&0x10) {
+            // The CX4 (the "sub type" byte $FFBF = $10). Its data ROM is a firmware file.
+            let dir = firmware_dir();
+            let rom = std::fs::read(dir.join("cx4.rom")).map_err(|_| format!(
+                "this game uses Capcom's CX4 chip, and the chip's built-in tables (firmware) aren't included with \
+                 Mode7 because they belong to Capcom. Put a copy of cx4.rom in {}", dir.display()))?;
+            let mut cx4 = Cx4::new(&rom)?;
+            if header.is_pal() { cx4.master_hz = 21_281_370; }
+            chip = Chip::Cx4(Box::new(cx4));
+        }
+        if header.cart_type >> 4 == 0xf && best == MapMode::LoRom && data.get(best.header_offset() - 1) == Some(&0x02) {
+            // The ST018 (the "sub type" byte $FFBF = 2). Its programs are a firmware file.
+            let dir = firmware_dir();
+            let firmware = std::fs::read(dir.join("st018.rom")).map_err(|_| format!(
+                "this game uses Seta's ST018 chip, and the chip's program (firmware) isn't included with Mode7 \
+                 because it belongs to Seta. Put a copy of st018.rom in {}", dir.display()))?;
+            let mut st = St018::new(&firmware)?;
+            if header.is_pal() { st.master_hz = 21_281_370; }
+            chip = Chip::St018(Box::new(st));
+        }
         if chip_kind(&header) == Some("SA-1") && best == MapMode::LoRom {
             chip = Chip::Sa1(Box::new(Sa1::new(header.is_pal())));
         }
@@ -430,6 +484,9 @@ impl Cart {
             Chip::None => None,
             Chip::SuperFx(_) => Some("Super FX"),
             Chip::Dsp(..) => Some("DSP"),
+            Chip::St01x(ref st) => Some(if st.clock_hz == 15_000_000 { "ST011" } else { "ST010" }),
+            Chip::Cx4(_) => Some("CX4"),
+            Chip::St018(_) => Some("ST018"),
             Chip::Sa1(_) => Some("SA-1"),
         }
     }
@@ -488,7 +545,32 @@ impl Cart {
             Chip::None => {}
             Chip::SuperFx(fx) => fx.run_until(&mut superfx::Mem { rom: &self.rom, ram: &mut self.sram }, now),
             Chip::Dsp(dsp, _) => dsp.run_until(now),
+            Chip::St01x(st) => st.run_until(now),
+            Chip::Cx4(cx4) => cx4.run_until(&self.rom, now),
+            Chip::St018(st) => st.run_until(now),
             Chip::Sa1(sa1) => sa1.run_until(&self.rom, &mut self.sram, now),
+        }
+    }
+
+    /// For chips that keep the battery-backed RAM inside themselves (ST010/ST011): copy it
+    /// into `sram` so it can be saved. Cheap when nothing changed.
+    pub fn sync_battery(&mut self) {
+        if let Chip::St01x(st) = &mut self.chip && st.ram_changed {
+            st.ram_changed = false;
+            for (i, w) in st.big_ram.iter().enumerate() {
+                self.sram[i * 2] = *w as u8;
+                self.sram[i * 2 + 1] = (*w >> 8) as u8;
+            }
+        }
+    }
+
+    /// The other way: after a battery save was loaded into `sram`, give it to the chip.
+    pub fn load_battery(&mut self) {
+        if let Chip::St01x(st) = &mut self.chip {
+            for (i, w) in st.big_ram.iter_mut().enumerate() {
+                *w = self.sram[i * 2] as u16 | (self.sram[i * 2 + 1] as u16) << 8;
+            }
+            st.ram_changed = false;
         }
     }
 
@@ -497,7 +579,7 @@ impl Cart {
         match &self.chip {
             Chip::None => false,
             Chip::SuperFx(fx) => fx.irq_line(),
-            Chip::Dsp(..) => false,
+            Chip::Dsp(..) | Chip::St01x(_) | Chip::Cx4(_) | Chip::St018(_) => false,
             Chip::Sa1(sa1) => sa1.snes_irq(),
         }
     }
@@ -508,6 +590,9 @@ impl Cart {
             Chip::None => {}
             Chip::SuperFx(fx) => fx.reset(),
             Chip::Dsp(dsp, _) => dsp.reset(),
+            Chip::St01x(st) => st.reset(),
+            Chip::Cx4(cx4) => cx4.reset(),
+            Chip::St018(st) => st.reset(),
             Chip::Sa1(sa1) => sa1.reset(),
         }
     }
@@ -516,6 +601,7 @@ impl Cart {
     pub fn vector_override(&self, addr: u32) -> Option<u8> {
         match &self.chip {
             Chip::Sa1(sa1) if addr >> 16 == 0 => sa1.snes_vector(addr as u16),
+            Chip::Cx4(cx4) if addr >> 16 == 0 => cx4.vector_override(addr as u16),
             _ => None,
         }
     }
@@ -563,6 +649,20 @@ impl Cart {
                 Some(status) => Some(dsp.snes_read(status)),
                 None => self.read(bank, addr),
             },
+            Chip::St01x(st) => match (bank & 0x7f, addr) {
+                (0x60..=0x67, 0x0000..=0x0fff) => Some(st.snes_read(addr & 1 != 0)),
+                (0x68..=0x6f, 0x0000..=0x0fff) => Some(st.snes_read_ram(addr)),
+                (0x60..=0x7f, 0x0000..=0x7fff) => None,
+                _ => self.rom_offset(bank, addr).map(|o| self.rom[o]),
+            },
+            Chip::Cx4(cx4) => match (bank & 0x7f, addr) {
+                (0x00..=0x3f, 0x6000..=0x7fff) => Some(cx4.snes_read(addr)),
+                _ => self.read(bank, addr),
+            },
+            Chip::St018(st) => match (bank & 0x7f, addr) {
+                (0x00..=0x3f, 0x3800..=0x38ff) => st.snes_read(addr),
+                _ => self.read(bank, addr),
+            },
         }
     }
 
@@ -597,6 +697,19 @@ impl Cart {
             Chip::Dsp(dsp, ports) => match ports.port(bank, addr) {
                 Some(status) => dsp.snes_write(status, value),
                 None => self.write(bank, addr, value),
+            },
+            Chip::St01x(st) => match (bank & 0x7f, addr) {
+                (0x60..=0x67, 0x0000..=0x0fff) => st.snes_write(addr & 1 != 0, value),
+                (0x68..=0x6f, 0x0000..=0x0fff) => st.snes_write_ram(addr, value),
+                _ => {}
+            },
+            Chip::Cx4(cx4) => match (bank & 0x7f, addr) {
+                (0x00..=0x3f, 0x6000..=0x7fff) => cx4.snes_write(&self.rom, addr, value),
+                _ => self.write(bank, addr, value),
+            },
+            Chip::St018(st) => match (bank & 0x7f, addr) {
+                (0x00..=0x3f, 0x3800..=0x38ff) => st.snes_write(addr, value),
+                _ => self.write(bank, addr, value),
             },
         }
     }
@@ -729,6 +842,9 @@ impl crate::state::Save for Cart {
             Chip::None => {}
             Chip::SuperFx(c) => s.sub("superfx", &mut **c),
             Chip::Dsp(c, _) => s.sub("dsp", &mut **c),
+            Chip::St01x(c) => s.sub("st01x", &mut **c),
+            Chip::Cx4(c) => s.sub("cx4", &mut **c),
+            Chip::St018(c) => s.sub("st018", &mut **c),
             Chip::Sa1(c) => s.sub("sa1", &mut **c),
         }
     }

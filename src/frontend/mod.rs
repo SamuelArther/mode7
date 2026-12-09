@@ -421,6 +421,7 @@ impl SramSaver {
             }
             Err(_) => println!("[mode7] no battery save yet (it will go in {})", path.display()),
         }
+        cart.load_battery(); // (chips that keep their battery RAM inside themselves)
         SramSaver { path: Some(path), on_disk: cart.sram.clone(), last_seen: cart.sram.clone(), last_change: None }
     }
 
@@ -735,6 +736,7 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, mut scripts: 
                 Event::Quit | Event::KeyDown { key: Key::Escape, .. } => break 'main,
                 Event::KeyDown { key: Key::F(11), .. } | Event::KeyDown { key: Key::Enter, alt: true } => p.toggle_fullscreen(),
                 Event::KeyDown { key: Key::F(2), .. } => {
+                    snes.bus.cart.sync_battery();
                     saver.update(&snes.bus.cart.sram, true); // don't lose a save that's still waiting
                     snes.reset();
                     println!("[mode7] reset");
@@ -803,6 +805,7 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, mut scripts: 
             if o.frames.is_some_and(|n| emulated >= n) { break 'main; }
         }
 
+        snes.bus.cart.sync_battery();
         saver.update(&snes.bus.cart.sram, false);
         if due > 0 {
             display_frame(&snes.bus.ppu, &mut frame, aspect);
@@ -843,6 +846,7 @@ fn run(p: &mut dyn Platform, mut snes: Snes, mut saver: SramSaver, mut scripts: 
         }
     }
 
+    snes.bus.cart.sync_battery();
     saver.update(&snes.bus.cart.sram, true); // save anything still waiting before we go
     let secs = start.elapsed().as_secs_f64();
     println!(
