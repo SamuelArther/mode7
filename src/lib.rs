@@ -4,11 +4,13 @@
 //! and any future frontend all use the same pieces from here.
 
 pub mod alu;
+pub mod apu;
 pub mod bus;
 pub mod cart;
 pub mod cpu;
 pub mod disasm;
 pub mod dma;
+pub mod dsp;
 pub mod joypad;
 pub mod png;
 pub mod ppu;
