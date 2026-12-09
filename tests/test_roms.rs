@@ -112,7 +112,9 @@ fn find_roms(dir: &Path, out: &mut Vec<PathBuf>) {
     entries.sort();
     for p in entries {
         if p.is_dir() {
-            if p.file_name().is_some_and(|n| n == "out") { continue; }
+            // Only PeterLemon's ROMs come with screenshots. The other collections have their
+            // own test files: tests/undisbeliever.rs and tests/text_roms.rs.
+            if p.file_name().is_some_and(|n| ["out", "undisbeliever", "higan", "gilyon"].iter().any(|x| n == *x)) { continue; }
             find_roms(&p, out);
         } else if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sfc")) {
             out.push(p);
