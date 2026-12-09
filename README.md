@@ -14,6 +14,9 @@ A from-scratch Super Nintendo emulator by Samuel. Part of the same family as
 >
 > Sound is in: the SPC700 sound CPU passes all 256,000 SingleStepTests (every bus cycle),
 > and the S-DSP plays all 8 voices with echo, step by step in the real chip's order.
+>
+> Cartridge chips are in: the Super FX (55 of PeterLemon's 58 Super FX test ROMs match their
+> screenshots), the DSP-1/2/3/4 (with your own firmware file), and the SA-1.
 
 ## Playing
 
@@ -36,6 +39,23 @@ the game writes them (and when you quit).
 
 Testing without a window: `mode7 play game.sfc --hidden --frames 600 --dump 300,600 --wav out.wav --stats`,
 and `MODE7_PAD=start@400,b@460` presses buttons on those frames.
+
+## Cartridge chips
+
+Some games have an extra chip inside the cartridge. Mode7 finds out which one from the game's header.
+
+| Chip | What it is | Games |
+| --- | --- | --- |
+| Super FX (GSU-1/GSU-2) | A fast 3D/graphics computer that draws into cartridge RAM | Star Fox, Stunt Race FX, Vortex, Dirt Trax FX, Doom, Yoshi's Island, Winter Gold |
+| DSP-1 | A math chip (3D rotation and projection) | Pilotwings, Super Mario Kart, Suzuka 8 Hours, Ballz 3D, Super Air Diver, and about 12 more |
+| DSP-2 / DSP-3 / DSP-4 | The same chip with other programs | Dungeon Master / SD Gundam GX / Top Gear 3000 |
+| SA-1 | A second 65816 CPU, 3 times faster than the SNES's own | Super Mario RPG, Kirby Super Star, Kirby's Dream Land 3, PGA Tour 96, Marvelous, and about 30 more (mostly Japan-only) |
+
+The DSP chips run a program that's built into them at the factory. That program belongs to Nintendo, so
+it isn't included. If you have a copy, put it in `~/.mode7/firmware/` (or the folder in `MODE7_FIRMWARE_DIR`):
+`dsp1b.rom` (most DSP-1 games), `dsp1.rom` (Pilotwings), `dsp2.rom`, `dsp3.rom`, `dsp4.rom`. A copy
+stuck onto the end of the game file also works. Without it, the game won't start and Mode7 says which file is
+missing.
 
 ## Trying it
 
