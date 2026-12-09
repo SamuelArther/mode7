@@ -1,0 +1,49 @@
+{
+  "name": "Mode7",
+  "console": "Super Nintendo",
+  "status": "beta",
+  "version": "0.1.0",
+  "updated": "2026-12-09",
+  "suites": [
+    {
+      "name": "65816 CPU, SingleStepTests",
+      "pass": 5080400,
+      "fail": 0,
+      "skip": 0,
+      "total": 5080400,
+      "note": "registers, memory and every bus cycle"
+    },
+    {
+      "name": "SPC700 sound CPU, SingleStepTests",
+      "pass": 256000,
+      "fail": 0,
+      "skip": 0,
+      "total": 256000,
+      "note": ""
+    },
+    {
+      "name": "PeterLemon test ROMs",
+      "pass": 142,
+      "fail": 0,
+      "skip": 22,
+      "total": 164,
+      "note": "pixel for pixel; 12 screenshots proven not to be real SNES pictures, 10 music demos with no picture"
+    },
+    {
+      "name": "undisbeliever timing tests",
+      "pass": 3,
+      "fail": 0,
+      "skip": 0,
+      "total": 3,
+      "note": ""
+    },
+    {
+      "name": "Overload cx4test",
+      "pass": 7,
+      "fail": 0,
+      "skip": 0,
+      "total": 7,
+      "note": ""
+    }
+  ]
+}
