@@ -10,13 +10,16 @@
 //!                                                  (.png or .ppm)
 //!     mode7 <rom.sfc> --frames 600 --wav out.wav   ...and save the sound it made
 //!     mode7 --spc song.spc --wav out.wav [--seconds 30]   play an .spc sound snapshot
+//!     mode7 --ipl spc700.bin [...]    use your own dump of the SPC700 boot ROM (64 bytes):
+//!                                     it's copied to the firmware folder once, then used
+//!                                     with no flag (without one, Mode7 uses its own)
 
 mod frontend;
 
 use mode7::cart::Cart;
 use mode7::disasm;
 use mode7::snes::Snes;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn usage() -> ! {
     eprintln!("Mode7 {} beta: a from-scratch SNES emulator, part of fROM0", env!("CARGO_PKG_VERSION"));
@@ -27,13 +30,21 @@ fn usage() -> ! {
     eprintln!("       mode7 romdir [folder]         (show or change where your games are)");
     eprintln!("       mode7 <rom.sfc|rom.smc> [-n INSTRUCTIONS] [--trace] [--frames N] [--dump out.png|out.ppm] [--wav out.wav]");
     eprintln!("       mode7 --spc song.spc --wav out.wav [--seconds N]");
+    eprintln!("       mode7 --ipl FILE [...]              (use your own 64-byte SPC700 boot ROM dump: it's");
+    eprintln!("                                         copied to the firmware folder once, then used with no flag)");
     std::process::exit(2);
 }
 
 fn main() {
     // `mode7 play game.sfc` opens a window and plays the game; everything else is the
     // command line tools below.
-    let all: Vec<String> = std::env::args().collect();
+    let mut all: Vec<String> = std::env::args().collect();
+    if let Some(i) = all.iter().position(|a| a == "--ipl") {
+        let Some(file) = all.get(i + 1).cloned() else { usage() };
+        all.drain(i..=i + 1);
+        import_boot_rom(Path::new(&file));
+        if all.len() == 1 { return; } // just `mode7 --ipl FILE`: only the import
+    }
     match all.get(1).map(|s| s.as_str()) {
         Some("play") => return frontend::play(&all[2..]),
         Some("romdir") => return frontend::romdir_command(&all[2..]),
@@ -48,7 +59,7 @@ fn main() {
     let mut wav: Option<PathBuf> = None;
     let mut spc: Option<PathBuf> = None;
     let mut seconds: Option<f64> = None;
-    let mut args = std::env::args().skip(1);
+    let mut args = all.into_iter().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "-n" => instructions = args.next().and_then(|n| n.parse().ok()).unwrap_or_else(|| usage()),
@@ -99,6 +110,22 @@ fn main() {
         if cpu.stopped { " (stopped)" } else if cpu.waiting { " (waiting for an interrupt)" } else { "" },
     );
     if let Some(path) = wav { save_wav(&path, &snes.take_samples()); }
+}
+
+/// `--ipl FILE`: check a boot ROM dump and keep a copy in the firmware folder, where
+/// every console made after this finds it (see `mode7::apu::keep_a_copy`).
+fn import_boot_rom(file: &Path) {
+    let dir = mode7::cart::firmware_dir();
+    match mode7::apu::keep_a_copy(file, &dir) {
+        Ok(Some(copy)) => {
+            eprintln!("Saved your boot ROM to {}, so it keeps working even if you delete the original", copy.display())
+        }
+        Ok(None) => eprintln!("Your boot ROM is already saved at {}", dir.join("spc700.rom").display()),
+        Err(e) => {
+            eprintln!("{e}. Not copied.");
+            std::process::exit(1);
+        }
+    }
 }
 
 /// Run whole frames with no window (handy for checking the picture), then save the last one.

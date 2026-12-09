@@ -90,7 +90,9 @@ too: put `game.msu` and the music files `game-0.pcm`, `game-1.pcm`, ... next to 
 finds them. The XBand modem's keyboard is in as well (for test ROMs; there's no way to type on it yet).
 
 The sound computer's tiny 64-byte start-up program (the IPL) is built in: Mode7 has its own, written from
-scratch. If you put the real one in the firmware folder as `spc700.rom`, Mode7 uses that instead.
+scratch, and that's the default. If you have your own dump of the real one (exactly 64 bytes), it's opt-in:
+`mode7 --ipl FILE` checks it, copies it into the firmware folder (`~/.mode7/firmware/spc700.rom`) once, and
+from then on Mode7 uses it with no flag. The copy stays on your computer; Mode7 never comes with one.
 How the built-in one was written (clean-room, from a behavior-only spec): [CLEANROOM.md](CLEANROOM.md).
 
 ## Netplay own view

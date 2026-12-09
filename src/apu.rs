@@ -22,6 +22,53 @@ pub fn boot_rom_in(dir: &std::path::Path) -> Option<[u8; 64]> {
     <[u8; 64]>::try_from(bytes.as_slice()).ok()
 }
 
+/// Is this a plausible dump of an SPC700 boot ROM? It must be exactly 64 bytes, and its
+/// reset vector (the last 2 bytes, at $FFFE) must point inside the boot ROM itself
+/// ($FFC0-$FFFF), since that's where the SPC700 starts at power on.
+pub fn check_boot_rom_dump(bytes: &[u8]) -> Result<[u8; 64], String> {
+    let rom = <[u8; 64]>::try_from(bytes)
+        .map_err(|_| format!("it's {} bytes, and an SPC700 boot ROM is exactly 64", bytes.len()))?;
+    let reset = u16::from_le_bytes([rom[62], rom[63]]);
+    if reset < 0xffc0 {
+        return Err(format!("its reset vector (${reset:04X}) doesn't point into the boot ROM"));
+    }
+    Ok(rom)
+}
+
+/// Keep a copy of a boot ROM dump you gave with `--ipl FILE` as `dir`/spc700.rom (the
+/// firmware folder), so it's found from then on with no flag and keeps working even if
+/// the original is deleted. It's checked first (`check_boot_rom_dump`); a file that fails
+/// is not copied. The original is never moved or changed. Nothing happens if it's already
+/// that file or an identical copy is there (Ok(None)). A different spc700.rom already
+/// there is kept as spc700.previous.rom. The copy stays on this computer: it's never
+/// committed, uploaded, or sent over netplay. Using a dump is opt-in: without one, Mode7
+/// uses its own clean-room boot ROM.
+pub fn keep_a_copy(original: &std::path::Path, dir: &std::path::Path) -> Result<Option<std::path::PathBuf>, String> {
+    let bytes = std::fs::read(original).map_err(|e| format!("can't read {}: {e}", original.display()))?;
+    check_boot_rom_dump(&bytes).map_err(|e| format!("{} isn't an SPC700 boot ROM dump: {e}", original.display()))?;
+    let copy = dir.join("spc700.rom");
+    let same_file = |a: &std::path::Path, b: &std::path::Path| {
+        matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    };
+    if same_file(original, &copy) {
+        return Ok(None);
+    }
+    let there = std::fs::read(&copy).ok();
+    if there.as_deref() == Some(&bytes[..]) {
+        return Ok(None);
+    }
+    let failed = |e: std::io::Error| format!("can't write {}: {e}", copy.display());
+    std::fs::create_dir_all(dir).map_err(failed)?;
+    if there.is_some() {
+        std::fs::rename(&copy, dir.join("spc700.previous.rom")).map_err(failed)?;
+    }
+    // Written beside it first, then renamed, so there's never half a boot ROM there.
+    let part = dir.join("spc700.rom.part");
+    std::fs::write(&part, &bytes).map_err(failed)?;
+    std::fs::rename(&part, &copy).map_err(failed)?;
+    Ok(Some(copy))
+}
+
 // The boot ROM lives in src/ipl.rs (written clean-room from IPL-SPEC.md).
 pub use crate::ipl::IPL_ROM;
 
@@ -468,6 +515,59 @@ mod tests {
         assert_eq!(apu.cpu.pc, 0xffc0, "it runs the file's program");
         assert_ne!(apu.read_port(0), 0xaa, "not ours (ours says hello with $AA)");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--ipl FILE`: a dump is checked, copied into the firmware folder once (doing it
+    /// again changes nothing), found from then on, and the original stays. A wrong-size
+    /// file, or one whose reset vector points outside the boot ROM, is refused and not
+    /// copied. (A made-up 64-byte file stands in for a real dump.)
+    #[test]
+    fn a_boot_rom_dump_you_give_is_kept() {
+        let root = std::env::temp_dir().join(format!("mode7-ipl-import-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let firmware = root.join("firmware");
+        let original = root.join("my dump.bin");
+        std::fs::create_dir_all(&root).unwrap();
+        let mut dump = [0u8; 64];
+        dump[0] = 0x2f; // bra $FFC0
+        dump[1] = 0xfe;
+        dump[62] = 0xc0;
+        dump[63] = 0xff;
+        std::fs::write(&original, dump).unwrap();
+
+        let copy = keep_a_copy(&original, &firmware).unwrap().expect("copied the first time");
+        assert_eq!(copy, firmware.join("spc700.rom"));
+        assert_eq!(std::fs::read(&copy).unwrap(), dump);
+        assert!(original.exists(), "the original is never moved");
+        assert_eq!(boot_rom_in(&firmware), Some(dump), "found from then on with no flag");
+        assert_eq!(keep_a_copy(&original, &firmware).unwrap(), None, "already there: nothing to do");
+        assert_eq!(keep_a_copy(&copy, &firmware).unwrap(), None, "the copy itself: nothing to do");
+        assert!(!firmware.join("spc700.previous.rom").exists());
+
+        // A different dump replaces it; the old one is kept beside it.
+        let mut other = dump;
+        other[2] = 0x5a;
+        let other_path = root.join("other.bin");
+        std::fs::write(&other_path, other).unwrap();
+        assert!(keep_a_copy(&other_path, &firmware).unwrap().is_some());
+        assert_eq!(std::fs::read(&copy).unwrap(), other);
+        assert_eq!(std::fs::read(firmware.join("spc700.previous.rom")).unwrap(), dump);
+
+        // Wrong files are refused and nothing is copied.
+        let short = root.join("short.bin");
+        std::fs::write(&short, [0u8; 63]).unwrap();
+        assert!(keep_a_copy(&short, &firmware).is_err(), "63 bytes");
+        let long = root.join("long.bin");
+        std::fs::write(&long, [0u8; 65]).unwrap();
+        assert!(keep_a_copy(&long, &firmware).is_err(), "65 bytes");
+        let mut bad_vector = dump;
+        bad_vector[63] = 0x80;
+        let bad = root.join("bad.bin");
+        std::fs::write(&bad, bad_vector).unwrap();
+        assert!(keep_a_copy(&bad, &firmware).is_err(), "reset vector outside the boot ROM");
+        assert_eq!(std::fs::read(&copy).unwrap(), other, "a refused file changes nothing");
+        assert!(keep_a_copy(&root.join("not there.bin"), &firmware).is_err());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
