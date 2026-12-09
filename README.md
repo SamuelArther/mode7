@@ -15,6 +15,28 @@ A from-scratch Super Nintendo emulator by Samuel. Part of the same family as
 > Sound is in: the SPC700 sound CPU passes all 256,000 SingleStepTests (every bus cycle),
 > and the S-DSP plays all 8 voices with echo, step by step in the real chip's order.
 
+## Playing
+
+```
+mode7 play game.sfc
+```
+
+| Keyboard | Xbox controller | SNES |
+| --- | --- | --- |
+| arrow keys | d-pad or left stick | d-pad |
+| Z / X | A / B | B / A |
+| A / S | X / Y | Y / X |
+| Q / W | LB / RB (or the triggers) | L / R |
+| Enter | Start | Start |
+| Right Shift or Backspace | Back | Select |
+
+A second controller plays as player 2. **Esc** quits, **F2** is the reset button, **F11** (or Alt+Enter)
+switches fullscreen. Battery saves go in `~/.mode7/saves/<game>.srm`, saved about a second after
+the game writes them (and when you quit).
+
+Testing without a window: `mode7 play game.sfc --hidden --frames 600 --dump 300,600 --wav out.wav --stats`,
+and `MODE7_PAD=start@400,b@460` presses buttons on those frames.
+
 ## Trying it
 
 ```
