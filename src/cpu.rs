@@ -294,7 +294,19 @@ impl Cpu {
         let op = self.fetch(bus) as u16;
         self.direct_penalty(bus);
         bus.idle();
-        let ptr = self.direct_pointer(bus, op.wrapping_add(self.x));
+        let offset = op.wrapping_add(self.x);
+        let ptr = if self.e && self.d & 0xff != 0 {
+            // An odd one found on real hardware (gilyon's cputest): in emulation mode with
+            // the low byte of D not zero, the pointer's low byte is at D + operand + X as
+            // usual, but its high byte is at the NEXT byte wrapped inside that same page.
+            // (D=$011A, X=$EE, operand $F7: low byte from $02FF, high byte from $0200.)
+            let at = self.d.wrapping_add(offset);
+            let lo = bus.read(at as u32) as u16;
+            let hi = bus.read(((at & 0xff00) | (at.wrapping_add(1) & 0xff)) as u32) as u16;
+            hi << 8 | lo
+        } else {
+            self.direct_pointer(bus, offset)
+        };
         Ea::data((self.dbr as u32) << 16 | ptr as u32)
     }
     /// (dp),Y: read the pointer, then add Y. Reads spend an extra cycle if Y is 16-bit
