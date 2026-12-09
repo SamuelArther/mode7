@@ -340,7 +340,7 @@ mod tests {
     #[test]
     fn b_bus_to_a_bus() {
         let mut bus = new_bus();
-        bus.apu_out = [0x11, 0x22, 0x33, 0x44];
+        bus.apu.bus.port_out = [0x11, 0x22, 0x33, 0x44];
         setup(&mut bus, 0x80 | 4, 0x40, 8); // read the 4 sound ports twice
         bus.run_general_dma(1);
         assert_eq!(&bus.wram[0x1000..0x1008], &[0x11, 0x22, 0x33, 0x44, 0x11, 0x22, 0x33, 0x44]);

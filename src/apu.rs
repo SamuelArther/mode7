@@ -26,10 +26,12 @@ pub static IPL_ROM: [u8; 64] = [
     0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
 ];
 
-/// SPC700 cycles per SNES master clock cycle, as a fraction: the APU's 1.024 MHz over the
-/// NTSC master clock (236.25 MHz / 11 = 21.477 MHz). 1,024,000 x 11 / 236,250,000 = 5632 / 118125.
-const SPC_PER_MASTER_NUM: i64 = 5632;
-const SPC_PER_MASTER_DEN: i64 = 118125;
+/// SPC700 cycles per SNES master clock cycle, as a fraction (top, bottom): the APU's
+/// 1.024 MHz over the master clock.
+/// NTSC master clock: 236.25 MHz / 11 = 21.477 MHz. 1,024,000 x 11 / 236,250,000 = 5632 / 118125.
+const NTSC_RATIO: (i64, i64) = (5632, 118125);
+/// PAL master clock: 21.28137 MHz. 1,024,000 / 21,281,370 = 102400 / 2128137.
+const PAL_RATIO: (i64, i64) = (102400, 2128137);
 
 /// How many extra cycles each wait-state setting in TEST adds to a memory access.
 const WAIT_CYCLES: [u8; 4] = [0, 1, 4, 9];
@@ -200,6 +202,8 @@ pub struct Apu {
     /// owed (in 1/118125ths of a cycle; it goes negative when an instruction overshoots).
     synced_master: u64,
     credit: i64,
+    /// SPC700 cycles per master clock cycle (NTSC or PAL).
+    ratio: (i64, i64),
 }
 
 impl Default for Apu {
@@ -231,9 +235,16 @@ impl Apu {
             },
             synced_master: 0,
             credit: 0,
+            ratio: NTSC_RATIO,
         };
         apu.cpu.reset(&mut apu.bus);
         apu
+    }
+
+    /// A PAL console's main clock is a bit slower, but the APU's own crystal is the same,
+    /// so the APU gets a few more cycles per main clock cycle.
+    pub fn set_pal(&mut self, pal: bool) {
+        self.ratio = if pal { PAL_RATIO } else { NTSC_RATIO };
     }
 
     /// Run the SPC700 for one instruction.
@@ -252,11 +263,11 @@ impl Apu {
     pub fn run_until(&mut self, master_clock: u64) {
         let delta = master_clock.saturating_sub(self.synced_master);
         self.synced_master = master_clock;
-        self.credit += delta as i64 * SPC_PER_MASTER_NUM;
+        self.credit += delta as i64 * self.ratio.0;
         while self.credit > 0 {
             let before = self.bus.cycles;
             self.cpu.step(&mut self.bus);
-            self.credit -= (self.bus.cycles - before) as i64 * SPC_PER_MASTER_DEN;
+            self.credit -= (self.bus.cycles - before) as i64 * self.ratio.1;
         }
     }
 

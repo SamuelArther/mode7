@@ -15,6 +15,7 @@
 //! data bus (we keep it in `mdr`). Some games accidentally depend on that!
 
 use crate::alu::Alu;
+use crate::apu::Apu;
 use crate::cart::Cart;
 use crate::cpu;
 use crate::dma::DmaChannel;
@@ -65,11 +66,8 @@ pub struct Bus {
     /// $4212 bit 7: in vertical blank.
     pub in_vblank: bool,
 
-    // ----- B-bus stubs until the sound chip exists -----
-    /// $2140-$2143 written by the CPU (for the sound CPU to read).
-    pub apu_in: [u8; 4],
-    /// $2140-$2143 as the CPU reads them (written by the sound CPU).
-    pub apu_out: [u8; 4],
+    /// The sound computer (SPC700 + DSP). The CPU talks to it through $2140-$2143.
+    pub apu: Apu,
     /// For tests: remember every B-bus write as (register, value).
     pub log_b_bus: bool,
     pub b_bus_log: Vec<(u8, u8)>,
@@ -98,8 +96,7 @@ impl Bus {
             nmi_flag: false,
             irq_flag: false,
             in_vblank: false,
-            apu_in: [0; 4],
-            apu_out: [0; 4],
+            apu: { let mut apu = Apu::new(); apu.set_pal(pal); apu },
             log_b_bus: false,
             b_bus_log: Vec::new(),
         }
@@ -207,7 +204,11 @@ impl Bus {
             // $2137: reading it latches the H/V counters (the value itself is open bus).
             0x37 => { self.latch_counters(); None }
             0x00..=0x3f => self.ppu.read(reg),
-            0x40..=0x7f => Some(self.apu_out[(reg & 3) as usize]),
+            0x40..=0x7f => {
+                // The sound ports. Catch the sound computer up to "now" first.
+                self.apu.run_until(self.master_clock);
+                Some(self.apu.read_port(reg as usize & 3))
+            }
             0x80 => {
                 // WMDATA: read WRAM through the port, then move to the next byte.
                 let v = self.wram[self.wram_port_addr as usize];
@@ -222,8 +223,10 @@ impl Bus {
         if self.log_b_bus { self.b_bus_log.push((reg, value)); }
         match reg {
             0x00..=0x3f => self.ppu.write(reg, value),
-            // TODO(apu): the sound CPU isn't built yet.
-            0x40..=0x7f => self.apu_in[(reg & 3) as usize] = value,
+            0x40..=0x7f => {
+                self.apu.run_until(self.master_clock);
+                self.apu.write_port(reg as usize & 3, value);
+            }
             0x80 => {
                 self.wram[self.wram_port_addr as usize] = value;
                 self.wram_port_addr = (self.wram_port_addr + 1) & 0x1ffff;

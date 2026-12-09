@@ -30,6 +30,13 @@ impl Snes {
             self.cpu.nmi_pending = true;
         }
         self.cpu.irq_line = self.bus.irq_flag;
+        // Let the sound computer catch up.
+        self.bus.apu.run_until(self.bus.master_clock);
+    }
+
+    /// The sound made so far: interleaved stereo 16-bit samples (left, right, ...) at 32 kHz.
+    pub fn take_samples(&mut self) -> Vec<i16> {
+        self.bus.apu.take_samples()
     }
 
     /// Run until the PPU finishes a picture (the start of vertical blank).
