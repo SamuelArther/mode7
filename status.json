@@ -7,42 +7,72 @@
   "suites": [
     {
       "name": "65816 CPU, SingleStepTests",
+      "expected": 5080400,
+      "executed": 5080400,
       "pass": 5080400,
       "fail": 0,
       "skip": 0,
-      "total": 5080400,
+      "missing": 0,
+      "commit": "e218966",
+      "date": "2026-12-09",
+      "command": "cargo test --release --test singlestep",
+      "where": "local",
       "note": "registers, memory and every bus cycle"
     },
     {
       "name": "SPC700 sound CPU, SingleStepTests",
+      "expected": 256000,
+      "executed": 256000,
       "pass": 256000,
       "fail": 0,
       "skip": 0,
-      "total": 256000,
+      "missing": 0,
+      "commit": "e218966",
+      "date": "2026-12-09",
+      "command": "cargo test --release --test spc700",
+      "where": "local",
       "note": ""
     },
     {
       "name": "PeterLemon test ROMs",
+      "expected": 164,
+      "executed": 164,
       "pass": 142,
       "fail": 0,
       "skip": 22,
-      "total": 164,
-      "note": "pixel for pixel; 12 screenshots proven not to be real SNES pictures, 10 music demos with no picture"
+      "missing": 0,
+      "commit": "e218966",
+      "date": "2026-12-09",
+      "command": "cargo test --release --test test_roms -- --nocapture",
+      "where": "local",
+      "note": "pixel for pixel vs the reference screenshots; skips: 12 screenshots proven not to be real SNES pictures (checked every run), 10 music demos with no picture or self-check"
+    },
+    {
+      "name": "Self-checking test ROMs (blargg, byuu, gilyon, Sour, cx4test)",
+      "expected": 8,
+      "executed": 8,
+      "pass": 8,
+      "fail": 0,
+      "skip": 0,
+      "missing": 0,
+      "commit": "e218966",
+      "date": "2026-12-09",
+      "command": "cargo test --release --test text_roms",
+      "where": "local",
+      "note": "8 test functions; blargg's 'verify IPL ROM' check is excused with our own IPL (passes with the real one)"
     },
     {
       "name": "undisbeliever timing tests",
+      "expected": 3,
+      "executed": 3,
       "pass": 3,
       "fail": 0,
       "skip": 0,
-      "total": 3,
-      "note": ""
-    },
-    {
-      "name": "Overload cx4test",
-      "pass": 7,
-      "fail": 0,
-      "skip": 0,
-      "total": 7,
+      "missing": 0,
+      "commit": "e218966",
+      "date": "2026-12-09",
+      "command": "cargo test --release --test undisbeliever",
+      "where": "local",
       "note": ""
     }
   ]
